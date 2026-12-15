@@ -1,0 +1,9 @@
+# Programs built by make
+/server
+/client
+
+# Data created by the server while it runs
+/storage/
+/group.txt
+/server.log
+*.new

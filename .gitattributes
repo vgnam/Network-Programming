@@ -1,0 +1,2 @@
+# Linux line endings, so the project also builds in WSL after a clone on Windows
+* text=auto eol=lf
