@@ -34,6 +34,14 @@ static const struct action {
     {"Change password", "PASSWD", "ww", {"Old password", "New password"}},
     /* Groups */
     {"Create group", "MKGRP", "q", {"Group name"}},
+    {"List groups", "LSGRP", "", {NULL}},
+    {"List members", "MEMBERS", "w", {"Group id"}},
+    {"Ask to join a group", "JOIN", "w", {"Group id"}},
+    {"List join requests", "REQUESTS", "w", {"Group id"}},
+    {"Approve a request", "APPROVE", "ww", {"Group id", "Username"}},
+    {"Reject a request", "REJECT", "ww", {"Group id", "Username"}},
+    {"Leave a group", "LEAVE", "w", {"Group id"}},
+    {"Remove a member", "KICK", "ww", {"Group id", "Username"}},
     /* Files */
 };
 
@@ -167,7 +175,14 @@ static void run_command(const struct action *action)
                                    action->types[i] == 'q' ? " \"%s\"" : " %s", input);
     }
     send_command(command);
-    read_reply(line, sizeof(line));
+    if (read_reply(line, sizeof(line)) == 211) {
+        long count = atol(line + 4);        /* "211 <n>": exactly n records follow */
+
+        while (count-- > 0) {
+            read_line(line, sizeof(line));
+            printf("   %s\n", line);
+        }
+    }
 }
 
 int main(int argc, char *argv[])

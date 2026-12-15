@@ -36,6 +36,14 @@ static const struct command {
     {"QUIT", "", 0, cmd_quit},
     /* Groups */
     {"MKGRP", "q", 1, cmd_mkgrp},
+    {"LSGRP", "", 1, cmd_lsgrp},
+    {"MEMBERS", "n", 1, cmd_members},
+    {"JOIN", "n", 1, cmd_join},
+    {"REQUESTS", "n", 1, cmd_requests},
+    {"APPROVE", "nu", 1, cmd_approve},
+    {"REJECT", "nu", 1, cmd_reject},
+    {"LEAVE", "n", 1, cmd_leave},
+    {"KICK", "nu", 1, cmd_kick},
     /* Files */
 };
 

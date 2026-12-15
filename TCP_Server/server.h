@@ -12,6 +12,7 @@
 #define MAX_LINE 8192            /* One command line, including CRLF */
 #define NAME_SIZE 33             /* Username: 32 bytes + '\0' */
 #define PASSWORD_SIZE 65         /* Password: 64 bytes + '\0' */
+#define MAX_MEMBERS 50           /* Members of one group */
 #define GROUP_NAME_SIZE 65       /* Group name: 64 bytes + '\0' */
 #define STORAGE "storage"        /* storage/<gid>/ is the root directory of a group */
 
@@ -43,6 +44,14 @@ void cmd_quit(struct session *s, char **arg);
 /* group.c */
 void load_groups(void);
 void cmd_mkgrp(struct session *s, char **arg);
+void cmd_lsgrp(struct session *s, char **arg);
+void cmd_members(struct session *s, char **arg);
+void cmd_join(struct session *s, char **arg);
+void cmd_requests(struct session *s, char **arg);
+void cmd_approve(struct session *s, char **arg);
+void cmd_reject(struct session *s, char **arg);
+void cmd_leave(struct session *s, char **arg);
+void cmd_kick(struct session *s, char **arg);
 
 /* file.c */
 

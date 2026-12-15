@@ -1,15 +1,21 @@
 /*
- * Groups (progress version): MKGRP.
+ * Groups (progress version): MKGRP, LSGRP, MEMBERS, JOIN, REQUESTS, APPROVE,
+ * REJECT, LEAVE, KICK.
+ *
+ * TODO: 515/535 for the caller. Any logged-in user can run every command until
+ * the access control task is done.
  *
  * The lists are kept in memory and saved to group.txt after every change.
  */
 #include "server.h"
 
 #include <errno.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #define GROUP_FILE "group.txt"
 
@@ -25,10 +31,19 @@ struct member {
     long long joined_at;
 };
 
+/* A join request that waits for the leader. */
+struct request {
+    long long gid;
+    char user[NAME_SIZE];
+    long long at;
+};
+
 static struct group *groups = NULL;
 static struct member *members = NULL;
+static struct request *requests = NULL;
 static int group_count = 0;
 static int member_count = 0;
+static int request_count = 0;
 static long long next_gid = 1;
 
 /* Make an array one element longer. */
@@ -65,7 +80,76 @@ static void add_member(long long gid, const char *user, long long joined_at)
     m->joined_at = joined_at;
 }
 
-/* Read group.txt: lines N (next gid), G (group), M (member). */
+static void add_request(long long gid, const char *user, long long at)
+{
+    struct request *r;
+
+    requests = grow(requests, request_count, sizeof(*requests));
+    r = &requests[request_count++];
+    r->gid = gid;
+    snprintf(r->user, sizeof(r->user), "%s", user);
+    r->at = at;
+}
+
+static struct group *find_group(long long gid)
+{
+    int i;
+
+    for (i = 0; i < group_count; i++) {
+        if (groups[i].gid == gid) {
+            return &groups[i];
+        }
+    }
+    return NULL;
+}
+
+static struct member *find_member(long long gid, const char *user)
+{
+    int i;
+
+    for (i = 0; i < member_count; i++) {
+        if (members[i].gid == gid && strcmp(members[i].user, user) == 0) {
+            return &members[i];
+        }
+    }
+    return NULL;
+}
+
+static struct request *find_request(long long gid, const char *user)
+{
+    int i;
+
+    for (i = 0; i < request_count; i++) {
+        if (requests[i].gid == gid && strcmp(requests[i].user, user) == 0) {
+            return &requests[i];
+        }
+    }
+    return NULL;
+}
+
+static int count_members(long long gid)
+{
+    int count = 0;
+    int i;
+
+    for (i = 0; i < member_count; i++) {
+        count += members[i].gid == gid;
+    }
+    return count;
+}
+
+/* Delete by moving the last element into the empty place. */
+static void remove_member(struct member *m)
+{
+    *m = members[--member_count];
+}
+
+static void remove_request(struct request *r)
+{
+    *r = requests[--request_count];
+}
+
+/* Read group.txt: lines N (next gid), G (group), M (member), R (join request). */
 void load_groups(void)
 {
     char line[256];
@@ -75,7 +159,7 @@ void load_groups(void)
     int used;
     FILE *file = fopen(GROUP_FILE, "r");
 
-    group_count = member_count = 0;
+    group_count = member_count = request_count = 0;
     next_gid = 1;
     if (file == NULL) {
         return;
@@ -89,6 +173,8 @@ void load_groups(void)
             add_group(gid, user, line + used + 1);
         } else if (sscanf(line, "M %lld %32s %lld", &gid, user, &at) == 3) {
             add_member(gid, user, at);
+        } else if (sscanf(line, "R %lld %32s %lld", &gid, user, &at) == 3) {
+            add_request(gid, user, at);
         }
     }
     fclose(file);
@@ -110,11 +196,25 @@ static int save_groups(void)
     for (i = 0; i < member_count; i++) {
         fprintf(file, "M %lld %s %lld\n", members[i].gid, members[i].user, members[i].joined_at);
     }
+    for (i = 0; i < request_count; i++) {
+        fprintf(file, "R %lld %s %lld\n", requests[i].gid, requests[i].user, requests[i].at);
+    }
     ok = !ferror(file);
     if (fclose(file) != 0) {
         ok = 0;
     }
     return ok && rename(GROUP_FILE ".new", GROUP_FILE) == 0;
+}
+
+/* Save the change and reply. If saving fails, go back to the saved data. */
+static void save_and_reply(struct session *s, int code)
+{
+    if (save_groups()) {
+        reply_code(s, code);
+    } else {
+        load_groups();
+        reply_code(s, 480);
+    }
 }
 
 /* Group name: 1-64 bytes of valid UTF-8, without '/', '"', '\' or control characters. */
@@ -190,5 +290,201 @@ void cmd_mkgrp(struct session *s, char **arg)
     } else {
         load_groups();
         reply_code(s, 480);
+    }
+}
+
+/* Send one record of a list (a line after "211 <n>"). */
+static void send_record(struct session *s, const char *format, ...)
+{
+    char line[MAX_LINE];
+    va_list args;
+
+    va_start(args, format);
+    vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    send_all(s, line, strlen(line));
+    send_all(s, "\r\n", 2);
+}
+
+/* LSGRP: <gid> <n_members> <leader> <MEMBER/LEADER/NONE> <group_name> */
+void cmd_lsgrp(struct session *s, char **arg)
+{
+    int i;
+
+    (void)arg;
+    reply(s, "211 %d", group_count);
+    for (i = 0; i < group_count; i++) {
+        const char *role = strcmp(groups[i].leader, s->user) == 0 ? "LEADER"
+                           : find_member(groups[i].gid, s->user) != NULL ? "MEMBER" : "NONE";
+
+        send_record(s, "%lld %d %s %s %s", groups[i].gid, count_members(groups[i].gid),
+                    groups[i].leader, role, groups[i].name);
+    }
+}
+
+/* MEMBERS <gid>: <LEADER/MEMBER> <joined_at> <username> */
+void cmd_members(struct session *s, char **arg)
+{
+    long long gid = strtoll(arg[0], NULL, 10);
+    struct group *g = find_group(gid);
+    int i;
+
+    if (g == NULL) {
+        reply_code(s, 512);
+        return;
+    }
+    reply(s, "211 %d", count_members(gid));
+    for (i = 0; i < member_count; i++) {
+        if (members[i].gid == gid) {
+            send_record(s, "%s %lld %s",
+                        strcmp(g->leader, members[i].user) == 0 ? "LEADER" : "MEMBER",
+                        members[i].joined_at, members[i].user);
+        }
+    }
+}
+
+/* JOIN <gid> */
+void cmd_join(struct session *s, char **arg)
+{
+    long long gid = strtoll(arg[0], NULL, 10);
+
+    if (find_group(gid) == NULL) {
+        reply_code(s, 512);
+    } else if (find_member(gid, s->user) != NULL) {
+        reply_code(s, 525);
+    } else if (find_request(gid, s->user) != NULL) {
+        reply_code(s, 526);
+    } else {
+        add_request(gid, s->user, (long long)time(NULL));
+        save_and_reply(s, 260);
+    }
+}
+
+/* REQUESTS <gid>: <requested_at> <username> */
+void cmd_requests(struct session *s, char **arg)
+{
+    long long gid = strtoll(arg[0], NULL, 10);
+    int count = 0;
+    int i;
+
+    if (find_group(gid) == NULL) {
+        reply_code(s, 512);
+        return;
+    }
+    for (i = 0; i < request_count; i++) {
+        count += requests[i].gid == gid;
+    }
+    reply(s, "211 %d", count);
+    for (i = 0; i < request_count; i++) {
+        if (requests[i].gid == gid) {
+            send_record(s, "%lld %s", requests[i].at, requests[i].user);
+        }
+    }
+}
+
+/* APPROVE <gid> <username> */
+void cmd_approve(struct session *s, char **arg)
+{
+    long long gid = strtoll(arg[0], NULL, 10);
+    struct request *r = find_request(gid, arg[1]);
+
+    if (find_group(gid) == NULL) {
+        reply_code(s, 512);
+    } else if (!account_exists(arg[1])) {
+        reply_code(s, 511);
+    } else if (find_member(gid, arg[1]) != NULL) {
+        reply_code(s, 525);
+    } else if (r == NULL) {
+        reply_code(s, 516);
+    } else if (count_members(gid) >= MAX_MEMBERS) {
+        reply_code(s, 562);
+    } else {
+        add_member(gid, arg[1], (long long)time(NULL));
+        remove_request(r);
+        save_and_reply(s, 240);
+    }
+}
+
+/* REJECT <gid> <username> */
+void cmd_reject(struct session *s, char **arg)
+{
+    long long gid = strtoll(arg[0], NULL, 10);
+    struct request *r = find_request(gid, arg[1]);
+
+    if (find_group(gid) == NULL) {
+        reply_code(s, 512);
+    } else if (r == NULL) {
+        reply_code(s, 516);
+    } else {
+        remove_request(r);
+        save_and_reply(s, 240);
+    }
+}
+
+/* Delete a group with its (empty) directory, its members and its requests. */
+static void delete_group(struct session *s, struct group *g)
+{
+    char root[64];
+    long long gid = g->gid;
+    int i;
+
+    /* TODO: rmdir() refuses a directory that still has files in it. */
+    snprintf(root, sizeof(root), "%s/%lld", STORAGE, gid);
+    if (rmdir(root) != 0 && errno != ENOENT) {
+        reply_code(s, 480);
+        return;
+    }
+    for (i = member_count - 1; i >= 0; i--) {
+        if (members[i].gid == gid) {
+            remove_member(&members[i]);
+        }
+    }
+    for (i = request_count - 1; i >= 0; i--) {
+        if (requests[i].gid == gid) {
+            remove_request(&requests[i]);
+        }
+    }
+    group_count--;
+    *g = groups[group_count];
+    save_and_reply(s, 240);
+}
+
+/* LEAVE <gid>: the leader may leave only when nobody else is left. */
+void cmd_leave(struct session *s, char **arg)
+{
+    long long gid = strtoll(arg[0], NULL, 10);
+    struct group *g = find_group(gid);
+    struct member *m = find_member(gid, s->user);
+
+    if (g == NULL) {
+        reply_code(s, 512);
+    } else if (m == NULL) {
+        reply_code(s, 515);
+    } else if (strcmp(g->leader, s->user) != 0) {
+        remove_member(m);
+        save_and_reply(s, 240);
+    } else if (count_members(gid) > 1) {
+        reply_code(s, 545);
+    } else {
+        delete_group(s, g);
+    }
+}
+
+/* KICK <gid> <username> */
+void cmd_kick(struct session *s, char **arg)
+{
+    long long gid = strtoll(arg[0], NULL, 10);
+    struct group *g = find_group(gid);
+    struct member *m = find_member(gid, arg[1]);
+
+    if (g == NULL) {
+        reply_code(s, 512);
+    } else if (m == NULL) {
+        reply_code(s, 515);
+    } else if (strcmp(arg[1], g->leader) == 0) {
+        reply_code(s, 545);
+    } else {
+        remove_member(m);
+        save_and_reply(s, 240);
     }
 }
