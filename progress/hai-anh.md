@@ -1,4 +1,4 @@
-# Tiến độ: Phạm Hải Anh – 6/10 điểm
+# Tiến độ: Phạm Hải Anh – 7/10 điểm
 
 | Nhiệm vụ | Điểm | Trạng thái |
 |---|---|---|
@@ -7,16 +7,17 @@
 | Đăng nhập và quản lý phiên (LOGIN, QUIT, khóa sau 5 lần sai) | 2 | Xong, trừ mã 529 (xem dưới) |
 | Tạo nhóm chia sẻ (MKGRP, `group.txt`) | 1 | Xong |
 | Cơ chế vào/ra socket trên server | 2 | **Chưa** |
-| Kiểm soát quyền truy cập | 2 | **Chưa** |
+| Kiểm soát quyền truy cập: lệnh nhóm (`require_group`: 512, 515, 535) | 1 trong 2 | Xong, nhánh `quang-anh` đang dùng |
+| Kiểm soát quyền truy cập: lệnh file | 1 trong 2 | **Chưa** |
 
 ## Còn phải làm
 
 - **Vào/ra socket:** đang tạm dùng socket blocking, một client một lúc. Cần chuyển sang
   non-blocking + `poll()`, thêm mã 469 (server đầy), 499 (timeout).
   Mã 529 (tài khoản đang online nơi khác) chỉ có ý nghĩa sau bước này.
-- **Kiểm soát quyền:** cần một hàm dùng chung kiểm tra thành viên (515) và trưởng nhóm (535)
-  cho mọi lệnh nhóm và lệnh file.
+- **Kiểm soát quyền cho lệnh file:** gọi `require_group` trong các lệnh file của Nam
+  (tạo thư mục, upload, download: thành viên; xóa, sửa tên, copy, di chuyển: trưởng nhóm).
 
 ## Code ở đâu
 
-`TCP_Server/server.c`, `TCP_Server/account.c`, `cmd_mkgrp` trong `TCP_Server/group.c`.
+`TCP_Server/server.c`, `TCP_Server/account.c`, `cmd_mkgrp` và `require_group` trong `TCP_Server/group.c`.
