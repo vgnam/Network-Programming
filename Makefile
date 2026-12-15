@@ -1,7 +1,7 @@
 CC = gcc
 CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -O2 -D_FILE_OFFSET_BITS=64
 
-SERVER_SOURCES = TCP_Server/server.c TCP_Server/account.c TCP_Server/group.c
+SERVER_SOURCES = TCP_Server/server.c TCP_Server/account.c TCP_Server/group.c TCP_Server/file.c
 
 .PHONY: all clean
 
