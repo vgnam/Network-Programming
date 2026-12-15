@@ -1,20 +1,17 @@
 /*
- * FSMP/4.1 file sharing server (TCP + non-blocking sockets + poll())
+ * FSMP/4.1 file sharing server (progress version)
  *
  * Usage: ./server Port_Number     (example: ./server 5500)
  *
- * One process serves all clients. poll() watches every socket. A connection
- * handles one command at a time, in LINE MODE (commands) or RAW MODE (file bytes).
+ * The sockets are blocking and the server talks to ONE client at a time; the
+ * next client waits in the accept queue. The poll() version is not done yet.
  */
 #include "server.h"
 
 #include <arpa/inet.h>
-#include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
-#include <poll.h>
-#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,10 +21,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define LOG_FILE "server.log"
-
-struct session sessions[MAX_CLIENTS];
-
 /* One row per command: name, argument types, login needed, handler.
  * Types: u = username, p = password, w = any word, n = number, q = "quoted string". */
 static const struct command {
@@ -36,33 +29,14 @@ static const struct command {
     int need_login;
     void (*handler)(struct session *s, char **arg);
 } commands[] = {
+    /* Accounts */
     {"REG", "up", 0, cmd_reg},
     {"LOGIN", "ww", 0, cmd_login},
     {"PASSWD", "pp", 1, cmd_passwd},
     {"QUIT", "", 0, cmd_quit},
+    /* Groups */
     {"MKGRP", "q", 1, cmd_mkgrp},
-    {"LSGRP", "", 1, cmd_lsgrp},
-    {"MEMBERS", "n", 1, cmd_members},
-    {"JOIN", "n", 1, cmd_join},
-    {"REQUESTS", "n", 1, cmd_requests},
-    {"APPROVE", "nu", 1, cmd_approve},
-    {"REJECT", "nu", 1, cmd_reject},
-    {"INVITE", "nu", 1, cmd_invite},
-    {"INVITATIONS", "", 1, cmd_invitations},
-    {"ACCEPTINV", "n", 1, cmd_acceptinv},
-    {"REJECTINV", "n", 1, cmd_rejectinv},
-    {"LEAVE", "n", 1, cmd_leave},
-    {"KICK", "nu", 1, cmd_kick},
-    {"TRANSFERLEAD", "nu", 1, cmd_transferlead},
-    {"LIST", "nq", 1, cmd_list},
-    {"MKD", "nq", 1, cmd_mkd},
-    {"RMD", "nq", 1, cmd_rmd},
-    {"DELE", "nq", 1, cmd_dele},
-    {"RENAME", "nqq", 1, cmd_rename},
-    {"MOVE", "nqq", 1, cmd_move},
-    {"COPY", "nqq", 1, cmd_copy},
-    {"STOR", "nnq", 1, cmd_stor},
-    {"RETR", "nq", 1, cmd_retr},
+    /* Files */
 };
 
 /* The fixed text of every reply code. 150, 211, 247 and 257 carry data, so they
@@ -91,61 +65,25 @@ static const struct {
 };
 
 /**
- * @function text_add: Append bytes to a growing buffer.
- *
- * @return: 1 on success, 0 if there is no memory.
+ * @function send_all: Send a whole buffer; send() may accept only a part of it.
  */
-int text_add(struct text *text, const char *data, size_t length)
+void send_all(struct session *s, const char *data, size_t length)
 {
-    char *bigger = realloc(text->data, text->length + length + 1);
+    size_t sent = 0;
 
-    if (bigger == NULL) {
-        return 0;
+    while (sent < length) {
+        ssize_t count = send(s->fd, data + sent, length - sent, MSG_NOSIGNAL);
+
+        if (count <= 0) {
+            s->quitting = 1;     /* The connection is broken */
+            return;
+        }
+        sent += (size_t)count;
     }
-    text->data = bigger;
-    memcpy(text->data + text->length, data, length);
-    text->length += length;
-    return 1;
 }
 
 /**
- * @function text_printf: Append one formatted piece of text (used for list records).
- *
- * @return: 1 on success, 0 if there is no memory.
- */
-int text_printf(struct text *text, const char *format, ...)
-{
-    char line[MAX_LINE];
-    va_list args;
-    int length;
-
-    va_start(args, format);
-    length = vsnprintf(line, sizeof(line), format, args);
-    va_end(args);
-    return length >= 0 && (size_t)length < sizeof(line) && text_add(text, line, (size_t)length);
-}
-
-/**
- * @function write_log: Append one line to the activity log.
- *
- * Format: [dd/mm/yyyy hh:mm:ss]$IP:Port$Username$Request$Result
- */
-static void write_log(const struct session *s, const char *result)
-{
-    char timestamp[32];
-    time_t now = time(NULL);
-    FILE *file = fopen(LOG_FILE, "a");
-
-    if (file == NULL) {
-        return;
-    }
-    strftime(timestamp, sizeof(timestamp), "%d/%m/%Y %H:%M:%S", localtime(&now));
-    fprintf(file, "[%s]$%s$%s$%s$%s\n", timestamp, s->address, s->user, s->request, result);
-    fclose(file);
-}
-
-/**
- * @function reply: Queue one reply line "<CODE> <TEXT>\r\n" and log it.
+ * @function reply: Send one reply line "<CODE> <TEXT>\r\n".
  */
 void reply(struct session *s, const char *format, ...)
 {
@@ -155,9 +93,8 @@ void reply(struct session *s, const char *format, ...)
     va_start(args, format);
     vsnprintf(line, sizeof(line), format, args);
     va_end(args);
-    write_log(s, line);
-    text_add(&s->out, line, strlen(line));
-    text_add(&s->out, "\r\n", 2);
+    send_all(s, line, strlen(line));
+    send_all(s, "\r\n", 2);
 }
 
 /**
@@ -173,67 +110,6 @@ void reply_code(struct session *s, int code)
             return;
         }
     }
-}
-
-/**
- * @function reply_list: Send "211 <n>" followed by exactly n record lines.
- *
- * The records are prepared before the header is sent.
- */
-void reply_list(struct session *s, int count, const struct text *records)
-{
-    reply(s, "211 %d", count);
-    if (records->length > 0 && !text_add(&s->out, records->data, records->length)) {
-        drop_session(s, "480 Out of memory");
-    }
-}
-
-/**
- * @function drop_session: Close a connection and free its resources.
- *
- * @param reason: Written to the log. An unfinished upload loses its temporary file.
- */
-void drop_session(struct session *s, const char *reason)
-{
-    if (s->state == CLOSED) {
-        return;
-    }
-    write_log(s, reason);
-    if (s->state == RAW_RECV || s->state == RAW_SEND) {
-        close(s->file_fd);
-        if (s->state == RAW_RECV) {
-            unlink(s->temp_path);
-        }
-    }
-    close(s->fd);
-    free(s->out.data);
-    s->out.data = NULL;
-    s->out.length = 0;
-    s->state = CLOSED;
-}
-
-/**
- * @function flush_output: Send as much of the output queue as the socket accepts.
- *
- * @return: 1 if the connection is fine, 0 if it is broken.
- */
-static int flush_output(struct session *s)
-{
-    while (s->out_sent < s->out.length) {
-        ssize_t count = send(s->fd, s->out.data + s->out_sent, s->out.length - s->out_sent,
-                             MSG_NOSIGNAL);
-
-        if (count < 0) {
-            return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
-        }
-        s->out_sent += (size_t)count;
-        s->last_active = time(NULL);
-    }
-    free(s->out.data);
-    s->out.data = NULL;
-    s->out.length = 0;
-    s->out_sent = 0;
-    return 1;
 }
 
 /**
@@ -304,34 +180,9 @@ static int parse_arguments(char *p, const char *types, char **arg)
 }
 
 /**
- * @function remember_request: Keep the command for the log, without passwords.
- */
-static void remember_request(struct session *s, const char *line)
-{
-    char *p;
-
-    if (strncmp(line, "LOGIN ", 6) == 0 || strncmp(line, "REG ", 4) == 0) {
-        const char *space = strchr(strchr(line, ' ') + 1, ' ');
-        int keep = space != NULL ? (int)(space - line) : (int)strlen(line);
-
-        snprintf(s->request, sizeof(s->request), "%.*s ***", keep, line);
-    } else if (strncmp(line, "PASSWD ", 7) == 0) {
-        snprintf(s->request, sizeof(s->request), "PASSWD *** ***");
-    } else {
-        snprintf(s->request, sizeof(s->request), "%s", line);
-    }
-    for (p = s->request; *p != '\0'; p++) {
-        if ((unsigned char)*p < 32) {
-            *p = '?';   /* A request must stay on one log line */
-        }
-    }
-}
-
-/**
  * @function handle_line: Process one command line (without CRLF).
  *
- * Order of checks: command name, arguments, login, then the command itself
- * checks names and paths, group and role, and finally the resources.
+ * Order of checks: command name, arguments, login, then the command itself.
  */
 static void handle_line(struct session *s, char *line)
 {
@@ -339,7 +190,6 @@ static void handle_line(struct session *s, char *line)
     char *rest;
     size_t i;
 
-    remember_request(s, line);
     rest = strchr(line, ' ');
     if (rest != NULL) {
         *rest++ = '\0';
@@ -361,187 +211,58 @@ static void handle_line(struct session *s, char *line)
 }
 
 /**
- * @function consume: Remove the first bytes of the input buffer.
+ * @function read_line: Read one command line that ends with CRLF.
+ *
+ * TCP is a stream: one recv() may give half a line or several lines. Reading one
+ * byte at a time is slow but simple, and it never takes bytes after the line.
+ *
+ * @return: 1 if "line" is ready, 0 if the client disconnected,
+ *          505 if the line is too long, 501 if it contains a NUL byte.
  */
-static void consume(struct session *s, size_t count)
+static int read_line(struct session *s, char *line)
 {
-    memmove(s->in, s->in + count, s->in_length - count);
-    s->in_length -= count;
+    size_t length = 0;           /* Bytes of this line, including '\r' */
+    char previous = '\0';
+    char c;
+
+    while (recv(s->fd, &c, 1, 0) == 1) {
+        if (previous == '\r' && c == '\n') {
+            if (length + 1 > MAX_LINE) {
+                return 505;
+            }
+            line[length - 1] = '\0';
+            return strlen(line) == length - 1 ? 1 : 501;
+        }
+        if (length < MAX_LINE) {
+            line[length] = c;
+            length++;
+        }
+        previous = c;
+    }
+    return 0;
 }
 
 /**
- * @function next_line: LINE MODE. Take one complete line from the buffer.
- *
- * TCP is a stream: a recv() may give half a line or several lines at once.
- *
- * @return: 1 if something was processed, 0 if more data is needed.
+ * @function serve_client: Handle the commands of one client until it leaves.
  */
-static int next_line(struct session *s)
+static void serve_client(struct session *s)
 {
-    size_t end = 0;
-    size_t length;
     char line[MAX_LINE];
+    int result;
 
-    while (end + 1 < s->in_length && !(s->in[end] == '\r' && s->in[end + 1] == '\n')) {
-        end++;
-    }
-    if (end + 1 >= s->in_length) {          /* No CRLF yet */
-        if (s->discarding || s->in_length >= MAX_LINE) {
-            /* Too long: throw the bytes away, but keep a '\r' that may start the CRLF. */
-            int keep = s->in_length > 0 && s->in[s->in_length - 1] == '\r';
-
-            consume(s, s->in_length - (size_t)keep);
-            s->discarding = 1;
-        }
-        return 0;
-    }
-
-    length = end + 2;
-    if (s->discarding || length > MAX_LINE) {
-        consume(s, length);
-        s->discarding = 0;
-        s->request[0] = '\0';
-        reply_code(s, 505);
-        return 1;
-    }
-    memcpy(line, s->in, end);
-    line[end] = '\0';
-    consume(s, length);
-    if (strlen(line) != end) {              /* A NUL byte inside the line */
-        s->request[0] = '\0';
-        reply_code(s, 501);
-    } else {
-        handle_line(s, line);
-    }
-    return 1;
-}
-
-/**
- * @function serve: Advance one connection as far as possible without blocking.
- *
- * A new command is read only after the previous reply has been sent completely.
- */
-void serve(struct session *s)
-{
-    while (s->state != CLOSED) {
-        if (!flush_output(s)) {
-            drop_session(s, s->state >= RAW_RECV ? "497 Transfer aborted" : "Disconnected");
-        } else if (s->out.length > 0 || s->job != 0) {
-            return;                          /* Wait for POLLOUT or for the job */
-        } else if (s->quitting) {
-            drop_session(s, "Disconnected");
-        } else if (s->state == RAW_SEND) {
-            send_step(s);
-            if (s->state == RAW_SEND) {      /* One block per turn, so others get served */
-                flush_output(s);
-                return;
-            }
-        } else if (s->state == RAW_RECV) {
-            if (!receive_step(s)) {
-                return;
-            }
-        } else if (!next_line(s)) {
-            return;
+    reply_code(s, 220);
+    while (!s->quitting && (result = read_line(s, line)) != 0) {
+        if (result == 1) {
+            handle_line(s, line);
+        } else {
+            reply_code(s, result);
         }
     }
+    close(s->fd);
 }
 
 /**
- * @function read_socket: Receive the available bytes of one client, then process them.
- */
-static void read_socket(struct session *s)
-{
-    ssize_t count = recv(s->fd, s->in + s->in_length, sizeof(s->in) - s->in_length, 0);
-
-    if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-        return;
-    }
-    if (count <= 0) {
-        drop_session(s, s->state == RAW_RECV ? "497 Transfer aborted" : "Disconnected");
-        return;
-    }
-    s->in_length += (size_t)count;
-    s->last_active = time(NULL);
-    serve(s);
-}
-
-/**
- * @function accept_client: Accept one connection and greet it with 220 (or 469).
- */
-static void accept_client(int listen_fd)
-{
-    struct sockaddr_in address;
-    socklen_t length = sizeof(address);
-    char ip[INET_ADDRSTRLEN];
-    int fd = accept(listen_fd, (struct sockaddr *)&address, &length);
-    int i;
-
-    if (fd < 0) {
-        return;
-    }
-    for (i = 0; i < MAX_CLIENTS && sessions[i].state != CLOSED; i++) {
-    }
-    if (i == MAX_CLIENTS) {
-        send(fd, "469 Server is full\r\n", 20, MSG_NOSIGNAL);
-        close(fd);
-        return;
-    }
-    fcntl(fd, F_SETFL, O_NONBLOCK);
-    memset(&sessions[i], 0, sizeof(sessions[i]));
-    sessions[i].fd = fd;
-    sessions[i].state = NOT_AUTH;
-    sessions[i].last_active = time(NULL);
-    inet_ntop(AF_INET, &address.sin_addr, ip, sizeof(ip));
-    snprintf(sessions[i].address, sizeof(sessions[i].address), "%s:%d", ip, ntohs(address.sin_port));
-    reply_code(&sessions[i], 220);
-    serve(&sessions[i]);
-}
-
-/**
- * @function check_timeout: Close a connection that has been silent for too long.
- */
-static void check_timeout(struct session *s)
-{
-    int raw = s->state == RAW_RECV || s->state == RAW_SEND;
-
-    if (time(NULL) - s->last_active < (raw ? TRANSFER_TIMEOUT : IDLE_TIMEOUT)) {
-        return;
-    }
-    if (raw) {
-        drop_session(s, "499 Transfer timeout");   /* Never put a reply inside file bytes */
-    } else {
-        if (s->out.length == 0) {
-            send(s->fd, "499 Session timeout\r\n", 21, MSG_NOSIGNAL);
-        }
-        drop_session(s, "499 Session timeout");
-    }
-}
-
-/**
- * @function prepare_storage: Create the storage folders and remove old temporary files.
- */
-static void prepare_storage(void)
-{
-    DIR *dir;
-    struct dirent *entry;
-    char path[PATH_MAX];
-
-    mkdir(STORAGE, 0755);
-    mkdir(TEMP_DIR, 0755);
-    dir = opendir(TEMP_DIR);
-    if (dir == NULL) {
-        perror("Could not open the storage directory");
-        exit(EXIT_FAILURE);
-    }
-    while ((entry = readdir(dir)) != NULL) {
-        snprintf(path, sizeof(path), "%s/%s", TEMP_DIR, entry->d_name);
-        unlink(path);
-    }
-    closedir(dir);
-}
-
-/**
- * @function open_listener: Create the non-blocking listening socket.
+ * @function open_listener: Create the listening socket.
  */
 static int open_listener(int port)
 {
@@ -556,8 +277,7 @@ static int open_listener(int port)
     if (fd < 0 ||
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &option, sizeof(option)) != 0 ||
         bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0 ||
-        listen(fd, 128) != 0 ||
-        fcntl(fd, F_SETFL, O_NONBLOCK) != 0) {
+        listen(fd, 128) != 0) {
         perror("Could not start the server");
         exit(EXIT_FAILURE);
     }
@@ -566,17 +286,15 @@ static int open_listener(int port)
 
 int main(int argc, char *argv[])
 {
-    struct pollfd fds[MAX_CLIENTS + 1];   /* fds[i + 1] belongs to sessions[i] */
+    struct session s;
     int listen_fd;
     int port;
-    int i;
 
     if (argc != 2 || (port = atoi(argv[1])) < 1 || port > 65535) {
         fprintf(stderr, "Usage: %s Port_Number\n", argv[0]);
         return EXIT_FAILURE;
     }
-    signal(SIGPIPE, SIG_IGN);
-    prepare_storage();
+    mkdir(STORAGE, 0755);
     load_accounts();
     load_groups();
     listen_fd = open_listener(port);
@@ -584,42 +302,10 @@ int main(int argc, char *argv[])
     fflush(stdout);
 
     while (1) {
-        fds[0].fd = listen_fd;
-        fds[0].events = POLLIN;
-        for (i = 0; i < MAX_CLIENTS; i++) {
-            struct session *s = &sessions[i];
-
-            /* poll() ignores a negative fd: unused slots and sessions waiting for a job. */
-            fds[i + 1].fd = (s->state == CLOSED || s->job != 0) ? -1 : s->fd;
-            fds[i + 1].events = (s->out.length > 0 || s->state == RAW_SEND) ? POLLOUT : POLLIN;
-        }
-        /* Wake up regularly to check timeouts and finished jobs. */
-        if (poll(fds, MAX_CLIENTS + 1, 100) < 0) {
-            continue;
-        }
-        for (i = 0; i < MAX_CLIENTS; i++) {
-            struct session *s = &sessions[i];
-
-            if (s->state == CLOSED) {
-                continue;
-            }
-            if (s->job != 0) {
-                check_job(s);
-                continue;
-            }
-            if (fds[i + 1].revents != 0) {
-                if (fds[i + 1].events == POLLIN) {
-                    read_socket(s);
-                } else {
-                    serve(s);
-                }
-            }
-            if (s->state != CLOSED && s->job == 0) {
-                check_timeout(s);
-            }
-        }
-        if (fds[0].revents & POLLIN) {
-            accept_client(listen_fd);
+        memset(&s, 0, sizeof(s));
+        s.fd = accept(listen_fd, NULL, NULL);
+        if (s.fd >= 0) {
+            serve_client(&s);
         }
     }
 }

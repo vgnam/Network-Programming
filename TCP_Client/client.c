@@ -1,5 +1,5 @@
 /*
- * FSMP/4.1 file sharing client
+ * FSMP/4.1 file sharing client (progress version)
  *
  * Usage: ./client IP_Addr Port_Number     (example: ./client 127.0.0.1 5500)
  *
@@ -9,7 +9,6 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <arpa/inet.h>
-#include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdint.h>
@@ -17,12 +16,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 #define LINE_SIZE 8192
-#define BLOCK_SIZE 65536
 
 /* One menu entry. Types: w = plain argument, q = argument sent in "quotes". */
 static const struct action {
@@ -30,35 +27,14 @@ static const struct action {
     const char *command;
     const char *types;
     const char *prompts[3];
-    const char *columns;      /* Header of the list, for the commands that answer 211 */
 } actions[] = {
-    {"Register", "REG", "ww", {"New username", "New password"}, NULL},
-    {"Log in", "LOGIN", "ww", {"Username", "Password"}, NULL},
-    {"Change password", "PASSWD", "ww", {"Old password", "New password"}, NULL},
-    {"Log out", "QUIT", "", {NULL}, NULL},
-    {"Create group", "MKGRP", "q", {"Group name"}, NULL},
-    {"List groups", "LSGRP", "", {NULL}, "gid members leader your_role name"},
-    {"List members", "MEMBERS", "w", {"Group id"}, "role joined_at username"},
-    {"Ask to join a group", "JOIN", "w", {"Group id"}, NULL},
-    {"List join requests", "REQUESTS", "w", {"Group id"}, "requested_at username"},
-    {"Approve a request", "APPROVE", "ww", {"Group id", "Username"}, NULL},
-    {"Reject a request", "REJECT", "ww", {"Group id", "Username"}, NULL},
-    {"Invite a user", "INVITE", "ww", {"Group id", "Username"}, NULL},
-    {"My invitations", "INVITATIONS", "", {NULL}, "gid invited_by invited_at name"},
-    {"Accept an invitation", "ACCEPTINV", "w", {"Group id"}, NULL},
-    {"Reject an invitation", "REJECTINV", "w", {"Group id"}, NULL},
-    {"Leave a group", "LEAVE", "w", {"Group id"}, NULL},
-    {"Remove a member", "KICK", "ww", {"Group id", "Username"}, NULL},
-    {"Transfer leadership", "TRANSFERLEAD", "ww", {"Group id", "New leader"}, NULL},
-    {"List a folder", "LIST", "wq", {"Group id", "Folder (/ = root)"}, "type size mtime name"},
-    {"Create a folder", "MKD", "wq", {"Group id", "New folder path"}, NULL},
-    {"Delete a folder", "RMD", "wq", {"Group id", "Folder path"}, NULL},
-    {"Delete a file", "DELE", "wq", {"Group id", "File path"}, NULL},
-    {"Rename", "RENAME", "wqq", {"Group id", "Path", "New name"}, NULL},
-    {"Move", "MOVE", "wqq", {"Group id", "Source path", "Destination folder"}, NULL},
-    {"Copy", "COPY", "wqq", {"Group id", "Source path", "Destination path"}, NULL},
-    {"Upload a file", "STOR", "", {NULL}, NULL},
-    {"Download a file", "RETR", "", {NULL}, NULL},
+    /* Accounts */
+    {"Register", "REG", "ww", {"New username", "New password"}},
+    {"Log in", "LOGIN", "ww", {"Username", "Password"}},
+    {"Change password", "PASSWD", "ww", {"Old password", "New password"}},
+    /* Groups */
+    {"Create group", "MKGRP", "q", {"Group name"}},
+    /* Files */
 };
 
 #define ACTION_COUNT ((int)(sizeof(actions) / sizeof(actions[0])))
@@ -92,16 +68,6 @@ static const struct {
 };
 
 static int server_fd;
-static char temp_path[1100];    /* Unfinished download, "" if there is none */
-
-/* Runs at exit: an incomplete download must not stay on disk. */
-static void remove_temp(void)
-{
-    if (temp_path[0] != '\0') {
-        unlink(temp_path);
-        temp_path[0] = '\0';
-    }
-}
 
 /* The connection cannot be used any more: stop the program. */
 static void lost_connection(void)
@@ -120,14 +86,6 @@ static void send_all(const char *data, size_t length)
         ssize_t count = send(server_fd, data + sent, length - sent, 0);
 
         if (count <= 0) {
-            /* The server may have said why before closing (for example 499). */
-            char reason[128];
-            ssize_t read_count = recv(server_fd, reason, sizeof(reason) - 1, MSG_DONTWAIT);
-
-            if (read_count > 0) {
-                reason[read_count] = '\0';
-                printf("%s", reason);
-            }
             lost_connection();
         }
         sent += (size_t)count;
@@ -169,12 +127,8 @@ static int read_reply(char *line, size_t capacity)
             break;
         }
     }
-    if (i == sizeof(messages) / sizeof(messages[0]) && code != 211) {
+    if (i == sizeof(messages) / sizeof(messages[0])) {
         printf("-> %s\n", line);
-    }
-    if (code == 499 || code == 469) {
-        close(server_fd);
-        exit(EXIT_FAILURE);
     }
     return code;
 }
@@ -197,7 +151,7 @@ static void send_command(const char *command)
     send_all("\r\n", 2);
 }
 
-/* Every command except STOR and RETR: build the line, send it, show the answer. */
+/* Build the command line from the answers of the user, send it, show the reply. */
 static void run_command(const struct action *action)
 {
     char command[LINE_SIZE];
@@ -205,7 +159,6 @@ static void run_command(const struct action *action)
     char line[LINE_SIZE];
     size_t length;
     int i;
-    int code;
 
     length = (size_t)snprintf(command, sizeof(command), "%s", action->command);
     for (i = 0; action->types[i] != '\0'; i++) {
@@ -213,127 +166,8 @@ static void run_command(const struct action *action)
         length += (size_t)snprintf(command + length, sizeof(command) - length,
                                    action->types[i] == 'q' ? " \"%s\"" : " %s", input);
     }
-    if (strcmp(action->command, "LEAVE") == 0) {
-        ask("If you are the only leader, the group and its files are deleted. Continue? (y/n)",
-            input, sizeof(input));
-        if (strcmp(input, "y") != 0) {
-            return;
-        }
-    }
     send_command(command);
-    code = read_reply(line, sizeof(line));
-    if (code == 211) {
-        long count = atol(line + 4);        /* "211 <n>": exactly n records follow */
-
-        printf("-> %ld record(s): %s\n", count, action->columns);
-        while (count-- > 0) {
-            read_line(line, sizeof(line));
-            printf("   %s\n", line);
-        }
-    } else if (code == 221) {
-        close(server_fd);
-        exit(EXIT_SUCCESS);
-    }
-}
-
-/* STOR: send the command, wait for 150, send the bytes, wait for 226. */
-static void upload(void)
-{
-    char gid[32];
-    char local[1024];
-    char remote[2048];
-    char line[LINE_SIZE];
-    char command[LINE_SIZE];
-    char block[BLOCK_SIZE];
-    struct stat info;
-    unsigned long long remaining;
-    int file;
-
-    ask("Group id", gid, sizeof(gid));
-    ask("Local file", local, sizeof(local));
-    ask("Path on the server (for example /docs/a.bin)", remote, sizeof(remote));
-    file = open(local, O_RDONLY);
-    if (file < 0 || fstat(file, &info) != 0 || !S_ISREG(info.st_mode)) {
-        printf("Cannot open this file.\n");
-        if (file >= 0) {
-            close(file);
-        }
-        return;
-    }
-    remaining = (unsigned long long)info.st_size;
-    snprintf(command, sizeof(command), "STOR %s %llu \"%s\"", gid, remaining, remote);
-    send_command(command);
-    if (read_reply(line, sizeof(line)) == 150) {
-        while (remaining > 0) {
-            ssize_t count = read(file, block,
-                                 remaining < BLOCK_SIZE ? (size_t)remaining : BLOCK_SIZE);
-
-            if (count <= 0) {
-                lost_connection();      /* The promised size cannot be sent */
-            }
-            send_all(block, (size_t)count);
-            remaining -= (unsigned long long)count;
-        }
-        read_reply(line, sizeof(line));
-    }
-    close(file);
-}
-
-/* RETR: save to a temporary file and keep it only after all bytes and 226. */
-static void download(void)
-{
-    char gid[32];
-    char remote[2048];
-    char local[1024];
-    char line[LINE_SIZE];
-    char command[LINE_SIZE];
-    char block[BLOCK_SIZE];
-    unsigned long long remaining;
-    int file;
-    int code;
-    int ok;
-
-    ask("Group id", gid, sizeof(gid));
-    ask("Path on the server", remote, sizeof(remote));
-    ask("Save as (local file)", local, sizeof(local));
-    if (local[0] == '\0' || access(local, F_OK) == 0) {
-        printf("Choose a file name that does not exist yet.\n");
-        return;
-    }
-    snprintf(temp_path, sizeof(temp_path), "%s.XXXXXX", local);
-    file = mkstemp(temp_path);
-    if (file < 0) {
-        perror("Cannot create the file");
-        temp_path[0] = '\0';
-        return;
-    }
-    snprintf(command, sizeof(command), "RETR %s \"%s\"", gid, remote);
-    send_command(command);
-    if (read_reply(line, sizeof(line)) != 150 ||
-        sscanf(line, "150 Opening data stream for %llu bytes", &remaining) != 1) {
-        close(file);
-        remove_temp();
-        return;
-    }
-    while (remaining > 0) {
-        ssize_t count = recv(server_fd, block,
-                             remaining < BLOCK_SIZE ? (size_t)remaining : BLOCK_SIZE, 0);
-
-        if (count <= 0 || write(file, block, (size_t)count) != count) {
-            lost_connection();          /* Closing the connection stops the transfer */
-        }
-        remaining -= (unsigned long long)count;
-    }
-    code = read_reply(line, sizeof(line));
-    ok = fchmod(file, 0644) == 0;
-    ok = close(file) == 0 && ok;
-    if (code == 226 && ok && rename(temp_path, local) == 0) {
-        temp_path[0] = '\0';
-        printf("Saved to %s\n", local);
-    } else {
-        remove_temp();
-        printf("The file was not saved.\n");
-    }
+    read_reply(line, sizeof(line));
 }
 
 int main(int argc, char *argv[])
@@ -362,7 +196,6 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
     signal(SIGPIPE, SIG_IGN);       /* A closed connection gives an error, not a crash */
-    atexit(remove_temp);
     if (read_reply(line, sizeof(line)) != 220) {
         return EXIT_FAILURE;
     }
@@ -372,18 +205,17 @@ int main(int argc, char *argv[])
         for (i = 0; i < ACTION_COUNT; i++) {
             printf("%2d. %-22s%s", i + 1, actions[i].label, i % 3 == 2 ? "\n" : "");
         }
-        printf(" 0. Exit\n");
+        printf("\n 0. Exit\n");
         ask("Your choice", choice, sizeof(choice));
         i = atoi(choice);
         if (strcmp(choice, "0") == 0) {
-            i = 4;                  /* Exit is the same as QUIT */
+            send_command("QUIT");
+            read_reply(line, sizeof(line));
+            close(server_fd);
+            return EXIT_SUCCESS;
         }
         if (i < 1 || i > ACTION_COUNT) {
             printf("Invalid choice.\n");
-        } else if (strcmp(actions[i - 1].command, "STOR") == 0) {
-            upload();
-        } else if (strcmp(actions[i - 1].command, "RETR") == 0) {
-            download();
         } else {
             run_command(&actions[i - 1]);
         }

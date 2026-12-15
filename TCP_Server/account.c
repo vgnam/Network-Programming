@@ -142,7 +142,6 @@ void cmd_reg(struct session *s, char **arg)
 void cmd_login(struct session *s, char **arg)
 {
     struct account *a;
-    int i;
 
     if (s->state != NOT_AUTH) {
         reply_code(s, 549);
@@ -173,12 +172,6 @@ void cmd_login(struct session *s, char **arg)
     if (a->status != 1) {
         reply_code(s, 541);
         return;
-    }
-    for (i = 0; i < MAX_CLIENTS; i++) {
-        if (sessions[i].state != CLOSED && strcmp(sessions[i].user, a->name) == 0) {
-            reply_code(s, 529);
-            return;
-        }
     }
     snprintf(s->user, sizeof(s->user), "%s", a->name);
     s->state = AUTHED;
