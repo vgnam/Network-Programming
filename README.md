@@ -1,6 +1,6 @@
 # FSMP/4.1 – Chia sẻ file theo nhóm (bản tiến độ)
 
-Bản này **chưa đủ 27 lệnh**: mỗi thành viên mới xong khoảng 60% phần việc của mình.
+Bản này **chưa đủ 27 lệnh**: mỗi thành viên mới xong khoảng 70% phần việc của mình.
 Đã xong gì, còn thiếu gì: xem thư mục [`progress/`](progress/).
 
 ## Build và chạy (Ubuntu 20.04, GCC)

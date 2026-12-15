@@ -39,7 +39,7 @@ static const struct action {
     {"Create a folder", "MKD", "wq", {"Group id", "New folder path"}},
     {"Delete a file", "DELE", "wq", {"Group id", "File path"}},
     {"Rename", "RENAME", "wqq", {"Group id", "Path", "New name"}},
-    {"Move a file", "MOVE", "wqq", {"Group id", "Source path", "Destination folder"}},
+    {"Move", "MOVE", "wqq", {"Group id", "Source path", "Destination folder"}},
     {"Copy a file", "COPY", "wqq", {"Group id", "Source path", "Destination path"}},
     {"Upload a file", "STOR", "", {NULL}},
     {"Download a file", "RETR", "", {NULL}},

@@ -2,11 +2,11 @@
  * Files and directories (progress version): MKD, DELE, RENAME, MOVE, COPY, STOR, RETR.
  *
  * A "group path" starts with "/" and is relative to storage/<gid>/.
- * MOVE and COPY work on files only. A whole file is kept in memory during an upload
+ * COPY works on files only. A whole file is kept in memory during an upload
  * or a download, so its size is limited to MAX_FILE.
  *
  * TODO: 515/535 for the caller. Any logged-in user can run every command until
- * the access control task is done.
+ * the access control task covers the file commands.
  */
 #include "server.h"
 
@@ -208,7 +208,18 @@ void cmd_rename(struct session *s, char **arg)
     }
 }
 
-/* MOVE <gid> "<source>" "<destination_dir>": files only, the name stays the same. */
+/* 1 if "path" is "dir" itself or is inside it. */
+static int is_inside(const char *path, const char *dir)
+{
+    size_t length = strlen(dir);
+
+    if (strcmp(dir, "/") == 0) {
+        return 1;
+    }
+    return strncmp(path, dir, length) == 0 && (path[length] == '\0' || path[length] == '/');
+}
+
+/* MOVE <gid> "<source>" "<destination_dir>": a file or a directory, the name stays the same. */
 void cmd_move(struct session *s, char **arg)
 {
     char path[PATH_MAX];
@@ -219,14 +230,17 @@ void cmd_move(struct session *s, char **arg)
     struct stat info;
 
     if (!open_path(s, arg[0], arg[1], path, full) ||
-        !open_path(s, arg[0], arg[2], folder, folder_full) ||
-        !check_file(s, full, &info)) {
+        !open_path(s, arg[0], arg[2], folder, folder_full)) {
         return;
     }
-    if (lstat(folder_full, &info) != 0) {
+    if (strcmp(path, "/") == 0) {
+        reply_code(s, 543);
+    } else if (lstat(full, &info) != 0 || lstat(folder_full, &info) != 0) {
         reply_code(s, error_code());
     } else if (!S_ISDIR(info.st_mode)) {
         reply_code(s, 573);
+    } else if (is_inside(folder, path)) {
+        reply_code(s, 543);                      /* Into itself or its own subtree */
     } else {
         snprintf(target, sizeof(target), "%s%s", folder_full, strrchr(path, '/'));
         move_entry(s, full, target);

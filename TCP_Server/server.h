@@ -45,6 +45,7 @@ void cmd_quit(struct session *s, char **arg);
 
 /* group.c */
 void load_groups(void);
+int require_group(struct session *s, const char *gid_text, int need_leader, long long *gid);
 void cmd_mkgrp(struct session *s, char **arg);
 
 /* file.c */

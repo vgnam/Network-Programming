@@ -1,5 +1,5 @@
 /*
- * Groups (progress version): MKGRP.
+ * Groups (progress version): MKGRP and the permission check.
  *
  * The lists are kept in memory and saved to group.txt after every change.
  */
@@ -65,6 +65,30 @@ static void add_member(long long gid, const char *user, long long joined_at)
     m->joined_at = joined_at;
 }
 
+static struct group *find_group(long long gid)
+{
+    int i;
+
+    for (i = 0; i < group_count; i++) {
+        if (groups[i].gid == gid) {
+            return &groups[i];
+        }
+    }
+    return NULL;
+}
+
+static struct member *find_member(long long gid, const char *user)
+{
+    int i;
+
+    for (i = 0; i < member_count; i++) {
+        if (members[i].gid == gid && strcmp(members[i].user, user) == 0) {
+            return &members[i];
+        }
+    }
+    return NULL;
+}
+
 /* Read group.txt: lines N (next gid), G (group), M (member). */
 void load_groups(void)
 {
@@ -115,6 +139,32 @@ static int save_groups(void)
         ok = 0;
     }
     return ok && rename(GROUP_FILE ".new", GROUP_FILE) == 0;
+}
+
+/**
+ * @function require_group: The permission checks shared by the group commands.
+ *
+ * Replies 512 (no such group), 515 (not a member) or 535 (not the leader).
+ * Membership is checked on every command and never cached.
+ *
+ * @return: 1 if the caller may continue (gid is filled in), 0 if a reply was sent.
+ */
+int require_group(struct session *s, const char *gid_text, int need_leader, long long *gid)
+{
+    struct group *g;
+
+    *gid = strtoll(gid_text, NULL, 10);
+    g = find_group(*gid);
+    if (g == NULL) {
+        reply_code(s, 512);
+    } else if (find_member(*gid, s->user) == NULL) {
+        reply_code(s, 515);
+    } else if (need_leader && strcmp(g->leader, s->user) != 0) {
+        reply_code(s, 535);
+    } else {
+        return 1;
+    }
+    return 0;
 }
 
 /* Group name: 1-64 bytes of valid UTF-8, without '/', '"', '\' or control characters. */
