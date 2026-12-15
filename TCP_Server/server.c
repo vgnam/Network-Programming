@@ -42,6 +42,8 @@ static const struct command {
     {"REQUESTS", "n", 1, cmd_requests},
     {"APPROVE", "nu", 1, cmd_approve},
     {"REJECT", "nu", 1, cmd_reject},
+    {"INVITE", "nu", 1, cmd_invite},
+    {"INVITATIONS", "", 1, cmd_invitations},
     {"LEAVE", "n", 1, cmd_leave},
     {"KICK", "nu", 1, cmd_kick},
     /* Files */

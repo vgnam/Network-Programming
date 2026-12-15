@@ -43,6 +43,7 @@ void cmd_quit(struct session *s, char **arg);
 
 /* group.c */
 void load_groups(void);
+int require_group(struct session *s, const char *gid_text, int need_leader, long long *gid);
 void cmd_mkgrp(struct session *s, char **arg);
 void cmd_lsgrp(struct session *s, char **arg);
 void cmd_members(struct session *s, char **arg);
@@ -50,6 +51,8 @@ void cmd_join(struct session *s, char **arg);
 void cmd_requests(struct session *s, char **arg);
 void cmd_approve(struct session *s, char **arg);
 void cmd_reject(struct session *s, char **arg);
+void cmd_invite(struct session *s, char **arg);
+void cmd_invitations(struct session *s, char **arg);
 void cmd_leave(struct session *s, char **arg);
 void cmd_kick(struct session *s, char **arg);
 

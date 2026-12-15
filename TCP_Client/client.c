@@ -40,6 +40,8 @@ static const struct action {
     {"List join requests", "REQUESTS", "w", {"Group id"}},
     {"Approve a request", "APPROVE", "ww", {"Group id", "Username"}},
     {"Reject a request", "REJECT", "ww", {"Group id", "Username"}},
+    {"Invite a user", "INVITE", "ww", {"Group id", "Username"}},
+    {"My invitations", "INVITATIONS", "", {NULL}},
     {"Leave a group", "LEAVE", "w", {"Group id"}},
     {"Remove a member", "KICK", "ww", {"Group id", "Username"}},
     /* Files */
