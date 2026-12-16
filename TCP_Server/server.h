@@ -24,12 +24,15 @@ struct session {
     enum state state;
     int quitting;                /* Close the socket: after QUIT or a broken connection */
     char user[NAME_SIZE];        /* Logged-in account, "" if none */
+    char address[64];            /* "IP:Port", for the log */
+    char request[MAX_LINE];      /* Command being processed, for the log */
 };
 
 /* server.c */
 void send_all(struct session *s, const char *data, size_t length);
 void reply(struct session *s, const char *format, ...);
 void reply_code(struct session *s, int code);
+void write_log(const struct session *s, const char *result);
 
 /* account.c */
 void load_accounts(void);
@@ -57,5 +60,12 @@ void cmd_leave(struct session *s, char **arg);
 void cmd_kick(struct session *s, char **arg);
 
 /* file.c */
+void cmd_mkd(struct session *s, char **arg);
+void cmd_dele(struct session *s, char **arg);
+void cmd_rename(struct session *s, char **arg);
+void cmd_move(struct session *s, char **arg);
+void cmd_copy(struct session *s, char **arg);
+void cmd_stor(struct session *s, char **arg);
+void cmd_retr(struct session *s, char **arg);
 
 #endif

@@ -21,6 +21,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#define LOG_FILE "server.log"
+
 /* One row per command: name, argument types, login needed, handler.
  * Types: u = username, p = password, w = any word, n = number, q = "quoted string". */
 static const struct command {
@@ -47,6 +49,13 @@ static const struct command {
     {"LEAVE", "n", 1, cmd_leave},
     {"KICK", "nu", 1, cmd_kick},
     /* Files */
+    {"MKD", "nq", 1, cmd_mkd},
+    {"DELE", "nq", 1, cmd_dele},
+    {"RENAME", "nqq", 1, cmd_rename},
+    {"MOVE", "nqq", 1, cmd_move},
+    {"COPY", "nqq", 1, cmd_copy},
+    {"STOR", "nnq", 1, cmd_stor},
+    {"RETR", "nq", 1, cmd_retr},
 };
 
 /* The fixed text of every reply code. 150, 211, 247 and 257 carry data, so they
@@ -93,7 +102,26 @@ void send_all(struct session *s, const char *data, size_t length)
 }
 
 /**
- * @function reply: Send one reply line "<CODE> <TEXT>\r\n".
+ * @function write_log: Append one line to the activity log.
+ *
+ * Format: [dd/mm/yyyy hh:mm:ss]$IP:Port$Username$Request$Result
+ */
+void write_log(const struct session *s, const char *result)
+{
+    char timestamp[32];
+    time_t now = time(NULL);
+    FILE *file = fopen(LOG_FILE, "a");
+
+    if (file == NULL) {
+        return;
+    }
+    strftime(timestamp, sizeof(timestamp), "%d/%m/%Y %H:%M:%S", localtime(&now));
+    fprintf(file, "[%s]$%s$%s$%s$%s\n", timestamp, s->address, s->user, s->request, result);
+    fclose(file);
+}
+
+/**
+ * @function reply: Send one reply line "<CODE> <TEXT>\r\n" and log it.
  */
 void reply(struct session *s, const char *format, ...)
 {
@@ -103,6 +131,7 @@ void reply(struct session *s, const char *format, ...)
     va_start(args, format);
     vsnprintf(line, sizeof(line), format, args);
     va_end(args);
+    write_log(s, line);
     send_all(s, line, strlen(line));
     send_all(s, "\r\n", 2);
 }
@@ -190,6 +219,30 @@ static int parse_arguments(char *p, const char *types, char **arg)
 }
 
 /**
+ * @function remember_request: Keep the command for the log, without passwords.
+ */
+static void remember_request(struct session *s, const char *line)
+{
+    char *p;
+
+    if (strncmp(line, "LOGIN ", 6) == 0 || strncmp(line, "REG ", 4) == 0) {
+        const char *space = strchr(strchr(line, ' ') + 1, ' ');
+        int keep = space != NULL ? (int)(space - line) : (int)strlen(line);
+
+        snprintf(s->request, sizeof(s->request), "%.*s ***", keep, line);
+    } else if (strncmp(line, "PASSWD ", 7) == 0) {
+        snprintf(s->request, sizeof(s->request), "PASSWD *** ***");
+    } else {
+        snprintf(s->request, sizeof(s->request), "%s", line);
+    }
+    for (p = s->request; *p != '\0'; p++) {
+        if ((unsigned char)*p < 32) {
+            *p = '?';   /* A request must stay on one log line */
+        }
+    }
+}
+
+/**
  * @function handle_line: Process one command line (without CRLF).
  *
  * Order of checks: command name, arguments, login, then the command itself.
@@ -200,6 +253,7 @@ static void handle_line(struct session *s, char *line)
     char *rest;
     size_t i;
 
+    remember_request(s, line);
     rest = strchr(line, ' ');
     if (rest != NULL) {
         *rest++ = '\0';
@@ -265,6 +319,7 @@ static void serve_client(struct session *s)
         if (result == 1) {
             handle_line(s, line);
         } else {
+            s->request[0] = '\0';
             reply_code(s, result);
         }
     }
@@ -294,9 +349,22 @@ static int open_listener(int port)
     return fd;
 }
 
+/**
+ * @function client_address: Write "IP:Port" of the client, for the log.
+ */
+static void client_address(const struct sockaddr_in *address, char *text, size_t capacity)
+{
+    char ip[INET_ADDRSTRLEN];
+
+    inet_ntop(AF_INET, &address->sin_addr, ip, sizeof(ip));
+    snprintf(text, capacity, "%s:%d", ip, ntohs(address->sin_port));
+}
+
 int main(int argc, char *argv[])
 {
     struct session s;
+    struct sockaddr_in address;
+    socklen_t length;
     int listen_fd;
     int port;
 
@@ -313,8 +381,10 @@ int main(int argc, char *argv[])
 
     while (1) {
         memset(&s, 0, sizeof(s));
-        s.fd = accept(listen_fd, NULL, NULL);
+        length = sizeof(address);
+        s.fd = accept(listen_fd, (struct sockaddr *)&address, &length);
         if (s.fd >= 0) {
+            client_address(&address, s.address, sizeof(s.address));
             serve_client(&s);
         }
     }

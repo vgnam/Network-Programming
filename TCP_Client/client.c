@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #define LINE_SIZE 8192
+#define MAX_FILE (10 * 1024 * 1024)   /* Larger files are not supported yet */
 
 /* One menu entry. Types: w = plain argument, q = argument sent in "quotes". */
 static const struct action {
@@ -45,6 +46,13 @@ static const struct action {
     {"Leave a group", "LEAVE", "w", {"Group id"}},
     {"Remove a member", "KICK", "ww", {"Group id", "Username"}},
     /* Files */
+    {"Create a folder", "MKD", "wq", {"Group id", "New folder path"}},
+    {"Delete a file", "DELE", "wq", {"Group id", "File path"}},
+    {"Rename", "RENAME", "wqq", {"Group id", "Path", "New name"}},
+    {"Move", "MOVE", "wqq", {"Group id", "Source path", "Destination folder"}},
+    {"Copy a file", "COPY", "wqq", {"Group id", "Source path", "Destination path"}},
+    {"Upload a file", "STOR", "", {NULL}},
+    {"Download a file", "RETR", "", {NULL}},
 };
 
 #define ACTION_COUNT ((int)(sizeof(actions) / sizeof(actions[0])))
@@ -187,6 +195,100 @@ static void run_command(const struct action *action)
     }
 }
 
+/* STOR: read the whole file, send the command, wait for 150, send the bytes. */
+static void upload(void)
+{
+    char gid[32];
+    char local[1024];
+    char remote[2048];
+    char line[LINE_SIZE];
+    char command[LINE_SIZE];
+    char *data = malloc(MAX_FILE + 1);
+    size_t size;
+    FILE *file;
+
+    ask("Group id", gid, sizeof(gid));
+    ask("Local file", local, sizeof(local));
+    ask("Path on the server (for example /docs/a.bin)", remote, sizeof(remote));
+    file = fopen(local, "rb");
+    if (data == NULL || file == NULL) {
+        printf("Cannot open this file.\n");
+    } else {
+        size = fread(data, 1, MAX_FILE + 1, file);
+        if (ferror(file)) {
+            printf("Cannot read this file.\n");
+        } else if (size > MAX_FILE) {
+            printf("This file is larger than 10 MB.\n");
+        } else {
+            snprintf(command, sizeof(command), "STOR %s %zu \"%s\"", gid, size, remote);
+            send_command(command);
+            if (read_reply(line, sizeof(line)) == 150) {
+                send_all(data, size);
+                read_reply(line, sizeof(line));
+            }
+        }
+    }
+    if (file != NULL) {
+        fclose(file);
+    }
+    free(data);
+}
+
+/* RETR: receive the whole file, and save it only after all bytes and 226. */
+static void download(void)
+{
+    char gid[32];
+    char remote[2048];
+    char local[1024];
+    char line[LINE_SIZE];
+    char command[LINE_SIZE];
+    char *data;
+    size_t size;
+    size_t received = 0;
+    FILE *file;
+    int ok;
+
+    ask("Group id", gid, sizeof(gid));
+    ask("Path on the server", remote, sizeof(remote));
+    ask("Save as (local file)", local, sizeof(local));
+    snprintf(command, sizeof(command), "RETR %s \"%s\"", gid, remote);
+    send_command(command);
+    if (read_reply(line, sizeof(line)) != 150 ||
+        sscanf(line, "150 Opening data stream for %zu bytes", &size) != 1) {
+        return;
+    }
+    data = size <= MAX_FILE ? malloc(size + 1) : NULL;
+    if (data == NULL) {
+        printf("This file is too large.\n");
+        lost_connection();              /* The bytes are coming, so stop here */
+        return;
+    }
+    while (received < size) {
+        ssize_t count = recv(server_fd, data + received, size - received, 0);
+
+        if (count <= 0) {
+            lost_connection();
+        }
+        received += (size_t)count;
+    }
+    if (read_reply(line, sizeof(line)) == 226) {
+        file = fopen(local, "wbx");     /* "x": never overwrite an existing file */
+        if (file == NULL) {
+            perror("Cannot create the file");
+        } else {
+            ok = fwrite(data, 1, size, file) == size;
+            ok = fclose(file) == 0 && ok;
+            if (ok) {
+                printf("Saved to %s\n", local);
+            } else {
+                printf("The file was not saved.\n");
+                unlink(local);
+            }
+        }
+    }
+    free(data);
+}
+
 int main(int argc, char *argv[])
 {
     struct sockaddr_in server_addr;
@@ -233,6 +335,10 @@ int main(int argc, char *argv[])
         }
         if (i < 1 || i > ACTION_COUNT) {
             printf("Invalid choice.\n");
+        } else if (strcmp(actions[i - 1].command, "STOR") == 0) {
+            upload();
+        } else if (strcmp(actions[i - 1].command, "RETR") == 0) {
+            download();
         } else {
             run_command(&actions[i - 1]);
         }
