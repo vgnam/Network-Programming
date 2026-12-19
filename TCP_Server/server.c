@@ -1,5 +1,5 @@
 /*
- * FSMP/4.1 file sharing server (TCP + non-blocking sockets + poll())
+ * FSMP/4.2 file sharing server (TCP + non-blocking sockets + poll())
  *
  * Usage: ./server Port_Number     (example: ./server 5500)
  *
@@ -29,7 +29,8 @@
 struct session sessions[MAX_CLIENTS];
 
 /* One row per command: name, argument types, login needed, handler.
- * Types: u = username, p = password, w = any word, n = number, q = "quoted string". */
+ * Types: u = new username, p = new password, w = any word, g = group id, n = file size,
+ *        q = "quoted string". */
 static const struct command {
     const char *name;
     const char *types;
@@ -38,35 +39,35 @@ static const struct command {
 } commands[] = {
     {"REG", "up", 0, cmd_reg},
     {"LOGIN", "ww", 0, cmd_login},
-    {"PASSWD", "pp", 1, cmd_passwd},
+    {"PASSWD", "wp", 1, cmd_passwd},
     {"QUIT", "", 0, cmd_quit},
     {"MKGRP", "q", 1, cmd_mkgrp},
     {"LSGRP", "", 1, cmd_lsgrp},
-    {"MEMBERS", "n", 1, cmd_members},
-    {"JOIN", "n", 1, cmd_join},
-    {"REQUESTS", "n", 1, cmd_requests},
-    {"APPROVE", "nu", 1, cmd_approve},
-    {"REJECT", "nu", 1, cmd_reject},
-    {"INVITE", "nu", 1, cmd_invite},
+    {"MEMBERS", "g", 1, cmd_members},
+    {"JOIN", "g", 1, cmd_join},
+    {"REQUESTS", "g", 1, cmd_requests},
+    {"APPROVE", "gw", 1, cmd_approve},
+    {"REJECT", "gw", 1, cmd_reject},
+    {"INVITE", "gw", 1, cmd_invite},
     {"INVITATIONS", "", 1, cmd_invitations},
-    {"ACCEPTINV", "n", 1, cmd_acceptinv},
-    {"REJECTINV", "n", 1, cmd_rejectinv},
-    {"LEAVE", "n", 1, cmd_leave},
-    {"KICK", "nu", 1, cmd_kick},
-    {"TRANSFERLEAD", "nu", 1, cmd_transferlead},
-    {"LIST", "nq", 1, cmd_list},
-    {"MKD", "nq", 1, cmd_mkd},
-    {"RMD", "nq", 1, cmd_rmd},
-    {"DELE", "nq", 1, cmd_dele},
-    {"RENAME", "nqq", 1, cmd_rename},
-    {"MOVE", "nqq", 1, cmd_move},
-    {"COPY", "nqq", 1, cmd_copy},
-    {"STOR", "nnq", 1, cmd_stor},
-    {"RETR", "nq", 1, cmd_retr},
+    {"ACCEPTINV", "g", 1, cmd_acceptinv},
+    {"REJECTINV", "g", 1, cmd_rejectinv},
+    {"LEAVE", "g", 1, cmd_leave},
+    {"KICK", "gw", 1, cmd_kick},
+    {"TRANSFERLEAD", "gw", 1, cmd_transferlead},
+    {"LIST", "gq", 1, cmd_list},
+    {"MKD", "gq", 1, cmd_mkd},
+    {"RMD", "gq", 1, cmd_rmd},
+    {"DELE", "gq", 1, cmd_dele},
+    {"RENAME", "gqq", 1, cmd_rename},
+    {"MOVE", "gqq", 1, cmd_move},
+    {"COPY", "gqq", 1, cmd_copy},
+    {"STOR", "gnq", 1, cmd_stor},
+    {"RETR", "gq", 1, cmd_retr},
 };
 
-/* The fixed text of every reply code. 150, 211, 247 and 257 carry data, so they
- * are written with reply() where they happen. */
+/* The fixed text of the reply codes. 150, 211, 247 and 257 carry data, so they are
+ * written with reply() where they happen. 469 and 499 are sent just before closing. */
 static const struct {
     int code;
     const char *text;
@@ -76,15 +77,16 @@ static const struct {
     {240, "Group operation successful"}, {250, "File operation successful"},
     {260, "Join request recorded"}, {261, "Invitation recorded"},
     {431, "Account temporarily locked"}, {443, "Directory or group busy"},
-    {444, "File busy"}, {469, "Server is full"}, {480, "Server error"},
-    {499, "Session timeout"}, {500, "Unknown command"}, {501, "Syntax error in arguments"},
+    {444, "File busy"}, {480, "Server error"},
+    {500, "Unknown command"}, {501, "Syntax error in arguments"},
     {505, "Line too long"}, {511, "User does not exist"}, {512, "Group does not exist"},
-    {514, "Path does not exist"}, {515, "Not a group member"}, {516, "No such request or invitation"},
+    {513, "Path or directory does not exist"}, {514, "File does not exist"},
+    {515, "Not a group member"}, {516, "No such request or invitation"},
     {521, "Username already exists"}, {522, "Group name already exists"},
     {523, "Destination already exists"}, {525, "Already a member"},
     {526, "Request or invitation already pending"}, {529, "Account is online elsewhere"},
     {530, "Not logged in"}, {531, "Wrong username or password"}, {535, "Leader permission required"},
-    {541, "Account is disabled"}, {543, "Operation not allowed on this path"},
+    {543, "Operation not allowed on this path"},
     {545, "Leader role conflict"}, {549, "Already logged in"}, {552, "Invalid group name"},
     {553, "Invalid name or path"}, {562, "Group is full"}, {573, "Not a directory"},
     {574, "Not a regular file"},
@@ -129,8 +131,12 @@ int text_printf(struct text *text, const char *format, ...)
  * @function write_log: Append one line to the activity log.
  *
  * Format: [dd/mm/yyyy hh:mm:ss]$IP:Port$Username$Request$Result
+ *
+ * @param user: "" if the client is not logged in (written as "-").
+ * @param request: The command line, or the name of an event (EV_...).
+ * @param result: The reply code, or "-" for an event without a reply.
  */
-static void write_log(const struct session *s, const char *result)
+void write_log(const char *address, const char *user, const char *request, const char *result)
 {
     char timestamp[32];
     time_t now = time(NULL);
@@ -140,12 +146,15 @@ static void write_log(const struct session *s, const char *result)
         return;
     }
     strftime(timestamp, sizeof(timestamp), "%d/%m/%Y %H:%M:%S", localtime(&now));
-    fprintf(file, "[%s]$%s$%s$%s$%s\n", timestamp, s->address, s->user, s->request, result);
+    fprintf(file, "[%s]$%s$%s$%s$%s\n", timestamp, address, user[0] != '\0' ? user : "-",
+            request, result);
     fclose(file);
 }
 
 /**
- * @function reply: Queue one reply line "<CODE> <TEXT>\r\n" and log it.
+ * @function reply: Queue one reply line "<CODE> <TEXT>\r\n", then log the command.
+ *
+ * Every command has one log line. 150 is not logged, because 226 or 480 will follow.
  */
 void reply(struct session *s, const char *format, ...)
 {
@@ -155,9 +164,12 @@ void reply(struct session *s, const char *format, ...)
     va_start(args, format);
     vsnprintf(line, sizeof(line), format, args);
     va_end(args);
-    write_log(s, line);
     text_add(&s->out, line, strlen(line));
     text_add(&s->out, "\r\n", 2);
+    line[3] = '\0';                          /* The log only needs the code */
+    if (strcmp(line, "150") != 0) {
+        write_log(s->address, s->user, s->request, line);
+    }
 }
 
 /**
@@ -184,21 +196,39 @@ void reply_list(struct session *s, int count, const struct text *records)
 {
     reply(s, "211 %d", count);
     if (records->length > 0 && !text_add(&s->out, records->data, records->length)) {
-        drop_session(s, "480 Out of memory");
+        drop_session(s, 0);
     }
 }
 
 /**
  * @function drop_session: Close a connection and free its resources.
  *
- * @param reason: Written to the log. An unfinished upload loses its temporary file.
+ * An unfinished upload loses its temporary file. No reply is put inside file bytes:
+ * a broken transfer is only written to the log.
+ *
+ * @param timeout: 1 if the client was silent for too long, 0 for any other reason.
  */
-void drop_session(struct session *s, const char *reason)
+void drop_session(struct session *s, int timeout)
 {
+    char event[MAX_LINE];
+    unsigned long long done = s->size - s->remaining;
+
     if (s->state == CLOSED) {
         return;
     }
-    write_log(s, reason);
+    if (s->state == RAW_RECV || s->state == RAW_SEND) {
+        if (s->state == RAW_SEND && done > 0) {
+            done -= s->out.length - s->out_sent;   /* Read from the file but not sent yet */
+        }
+        snprintf(event, sizeof(event), "%s %lld \"%s\" %llu/%llu bytes",
+                 timeout ? "EV_TRANSFER_TIMEOUT" : "EV_TRANSFER_ABORTED",
+                 s->gid, s->path, done, s->size);
+        write_log(s->address, s->user, event, "-");
+    } else if (timeout) {
+        write_log(s->address, s->user, "EV_IDLE_TIMEOUT", "499");
+    } else {
+        write_log(s->address, s->user, "EV_DISCONNECT", "-");
+    }
     if (s->state == RAW_RECV || s->state == RAW_SEND) {
         close(s->file_fd);
         if (s->state == RAW_RECV) {
@@ -227,7 +257,9 @@ static int flush_output(struct session *s)
             return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
         }
         s->out_sent += (size_t)count;
-        s->last_active = time(NULL);
+        if (s->state == RAW_SEND) {
+            s->last_active = time(NULL);
+        }
     }
     free(s->out.data);
     s->out.data = NULL;
@@ -247,14 +279,18 @@ static int valid_argument(char type, const char *value)
     if (type == 'p') {
         return is_password(value);
     }
-    if (type == 'n') {
+    if (type == 'g' || type == 'n') {
         if (value[0] == '\0' || strspn(value, "0123456789") != strlen(value)) {
+            return 0;
+        }
+        /* No leading zero. Only a file size may be "0". */
+        if (value[0] == '0' && (type == 'g' || value[1] != '\0')) {
             return 0;
         }
         errno = 0;
         return strtoull(value, NULL, 10) <= LLONG_MAX && errno == 0;
     }
-    return value[0] != '\0';
+    return value[0] != '\0' && strpbrk(value, "\r\n") == NULL;
 }
 
 /**
@@ -380,6 +416,7 @@ static int next_line(struct session *s)
 {
     size_t end = 0;
     size_t length;
+    size_t i;
     char line[MAX_LINE];
 
     while (end + 1 < s->in_length && !(s->in[end] == '\r' && s->in[end + 1] == '\n')) {
@@ -397,22 +434,23 @@ static int next_line(struct session *s)
     }
 
     length = end + 2;
+    s->last_active = time(NULL);            /* Only a complete line counts as activity */
     if (s->discarding || length > MAX_LINE) {
         consume(s, length);
         s->discarding = 0;
-        s->request[0] = '\0';
+        strcpy(s->request, "(line too long)");
         reply_code(s, 505);
         return 1;
     }
     memcpy(line, s->in, end);
     line[end] = '\0';
-    consume(s, length);
-    if (strlen(line) != end) {              /* A NUL byte inside the line */
-        s->request[0] = '\0';
-        reply_code(s, 501);
-    } else {
-        handle_line(s, line);
+    for (i = 0; i < end; i++) {
+        if (line[i] == '\0') {
+            line[i] = '\n';                 /* Refuse a NUL byte like a lone CR or LF */
+        }
     }
+    consume(s, length);
+    handle_line(s, line);
     return 1;
 }
 
@@ -425,11 +463,11 @@ void serve(struct session *s)
 {
     while (s->state != CLOSED) {
         if (!flush_output(s)) {
-            drop_session(s, s->state >= RAW_RECV ? "497 Transfer aborted" : "Disconnected");
+            drop_session(s, 0);
         } else if (s->out.length > 0 || s->job != 0) {
             return;                          /* Wait for POLLOUT or for the job */
         } else if (s->quitting) {
-            drop_session(s, "Disconnected");
+            drop_session(s, 0);
         } else if (s->state == RAW_SEND) {
             send_step(s);
             if (s->state == RAW_SEND) {      /* One block per turn, so others get served */
@@ -457,11 +495,13 @@ static void read_socket(struct session *s)
         return;
     }
     if (count <= 0) {
-        drop_session(s, s->state == RAW_RECV ? "497 Transfer aborted" : "Disconnected");
+        drop_session(s, 0);
         return;
     }
     s->in_length += (size_t)count;
-    s->last_active = time(NULL);
+    if (s->state == RAW_RECV) {
+        s->last_active = time(NULL);
+    }
     serve(s);
 }
 
@@ -473,16 +513,20 @@ static void accept_client(int listen_fd)
     struct sockaddr_in address;
     socklen_t length = sizeof(address);
     char ip[INET_ADDRSTRLEN];
+    char client[64];
     int fd = accept(listen_fd, (struct sockaddr *)&address, &length);
     int i;
 
     if (fd < 0) {
         return;
     }
+    inet_ntop(AF_INET, &address.sin_addr, ip, sizeof(ip));
+    snprintf(client, sizeof(client), "%s:%d", ip, ntohs(address.sin_port));
     for (i = 0; i < MAX_CLIENTS && sessions[i].state != CLOSED; i++) {
     }
     if (i == MAX_CLIENTS) {
-        send(fd, "469 Server is full\r\n", 20, MSG_NOSIGNAL);
+        send(fd, "469 Too many connections\r\n", 26, MSG_NOSIGNAL);
+        write_log(client, "", "EV_CONNECTION_LIMIT", "469");
         close(fd);
         return;
     }
@@ -491,8 +535,8 @@ static void accept_client(int listen_fd)
     sessions[i].fd = fd;
     sessions[i].state = NOT_AUTH;
     sessions[i].last_active = time(NULL);
-    inet_ntop(AF_INET, &address.sin_addr, ip, sizeof(ip));
-    snprintf(sessions[i].address, sizeof(sessions[i].address), "%s:%d", ip, ntohs(address.sin_port));
+    strcpy(sessions[i].address, client);
+    strcpy(sessions[i].request, "EV_CONNECT");
     reply_code(&sessions[i], 220);
     serve(&sessions[i]);
 }
@@ -507,14 +551,10 @@ static void check_timeout(struct session *s)
     if (time(NULL) - s->last_active < (raw ? TRANSFER_TIMEOUT : IDLE_TIMEOUT)) {
         return;
     }
-    if (raw) {
-        drop_session(s, "499 Transfer timeout");   /* Never put a reply inside file bytes */
-    } else {
-        if (s->out.length == 0) {
-            send(s->fd, "499 Session timeout\r\n", 21, MSG_NOSIGNAL);
-        }
-        drop_session(s, "499 Session timeout");
+    if (!raw && s->out.length == 0) {          /* Never put a reply inside file bytes */
+        send(s->fd, "499 Session timeout\r\n", 21, MSG_NOSIGNAL);
     }
+    drop_session(s, 1);
 }
 
 /**

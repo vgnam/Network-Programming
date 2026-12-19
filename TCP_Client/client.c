@@ -1,5 +1,5 @@
 /*
- * FSMP/4.1 file sharing client
+ * FSMP/4.2 file sharing client
  *
  * Usage: ./client IP_Addr Port_Number     (example: ./client 127.0.0.1 5500)
  *
@@ -73,19 +73,20 @@ static const struct {
     {250, "Done."}, {257, "Folder created."},
     {260, "Your join request is waiting for the leader."}, {261, "Invitation sent."},
     {431, "Too many wrong passwords. The account is locked for 5 minutes."},
-    {443, "The folder or group is busy. Try again later."},
+    {443, "The folder is busy. Try again later."},
     {444, "The file is busy. Try again later."}, {469, "The server is full."},
-    {480, "Server error. Try again later."}, {497, "The transfer was interrupted."},
+    {480, "Server error. Try again later."},
     {499, "Timed out. The server closed the connection."}, {500, "Unknown command."},
     {501, "Wrong or badly formed input."}, {505, "The command is too long."},
     {511, "This user does not exist."}, {512, "This group does not exist."},
-    {514, "The file or folder does not exist."}, {515, "Not a member of this group."},
+    {513, "The path or folder does not exist."}, {514, "The file does not exist."},
+    {515, "Not a member of this group."},
     {516, "There is no such request or invitation."}, {521, "This username is already taken."},
     {522, "This group name is already taken."}, {523, "The destination already exists."},
     {525, "Already a member of this group."}, {526, "A request or invitation is already waiting."},
     {529, "This account is in use on another connection."}, {530, "Please log in first."},
     {531, "Wrong username or password."}, {535, "Only the group leader can do this."},
-    {541, "This account is disabled."}, {543, "This is not allowed for this folder."},
+    {543, "This is not allowed for this folder."},
     {545, "Not possible for the leader. Transfer the leadership first."},
     {549, "Already logged in."}, {552, "Invalid group name."}, {553, "Invalid name or path."},
     {562, "The group is full."}, {573, "This is not a folder."}, {574, "This is not a file."},

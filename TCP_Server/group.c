@@ -171,7 +171,7 @@ void load_groups(void)
         if (sscanf(line, "N %lld", &gid) == 1) {
             next_gid = gid;
         } else if (sscanf(line, "G %lld %32s%n", &gid, user, &used) == 2) {
-            /* The name is the rest of the line: it may start with spaces. */
+            /* The name is the rest of the line: it may contain spaces. */
             line[strcspn(line, "\n")] = '\0';
             add_group(gid, user, line + used + 1);
         } else if (sscanf(line, "M %lld %32s %lld", &gid, user, &at) == 3) {
@@ -224,7 +224,8 @@ static void save_and_reply(struct session *s, int code)
 /**
  * @function require_group: The permission checks shared by many commands.
  *
- * Replies 512 (no such group), 515 (not a member) or 535 (not the leader).
+ * Replies 512 (no such group), then 535 for a leader command if the caller is not
+ * the leader, or 515 for a member command if the caller is not a member.
  * Membership is checked on every command and never cached.
  *
  * @return: 1 if the caller may continue (gid is filled in), 0 if a reply was sent.
@@ -237,30 +238,31 @@ int require_group(struct session *s, const char *gid_text, int need_leader, long
     g = find_group(*gid);
     if (g == NULL) {
         reply_code(s, 512);
-    } else if (find_member(*gid, s->user) == NULL) {
-        reply_code(s, 515);
     } else if (need_leader && strcmp(g->leader, s->user) != 0) {
         reply_code(s, 535);
+    } else if (find_member(*gid, s->user) == NULL) {
+        reply_code(s, 515);
     } else {
         return 1;
     }
     return 0;
 }
 
-/* Group name: 1-64 bytes of valid UTF-8, without '/', '"', '\' or control characters. */
+/* Group name: 1-64 bytes of valid UTF-8, without '/', '\' or control characters,
+ * and without a space at the beginning or the end. */
 static int is_group_name(const char *name)
 {
     const unsigned char *p = (const unsigned char *)name;
     size_t length = strlen(name);
 
-    if (length < 1 || length > 64) {
+    if (length < 1 || length > 64 || name[0] == ' ' || name[length - 1] == ' ') {
         return 0;
     }
     while (*p != '\0') {
         unsigned int c = *p++;
         int extra = 0;
 
-        if (c < 32 || c == 127 || c == '/' || c == '"' || c == '\\') {
+        if (c < 32 || c == 127 || c == '/' || c == '\\') {
             return 0;
         }
         if (c >= 0x80) {
@@ -459,7 +461,9 @@ void cmd_reject(struct session *s, char **arg)
         return;
     }
     p = find_pending(gid, arg[1]);
-    if (p == NULL || p->is_invite) {
+    if (!account_exists(arg[1])) {
+        reply_code(s, 511);
+    } else if (p == NULL || p->is_invite) {
         reply_code(s, 516);
     } else {
         remove_pending(p);
@@ -555,8 +559,12 @@ static void delete_group(struct session *s, long long gid)
     struct group *g;
     int i;
 
-    if (group_busy(gid) || !remove_group_files(gid)) {
-        reply_code(s, 480);   /* The client may try again later */
+    if (group_busy(gid)) {
+        reply_code(s, 443);   /* The client may try again later */
+        return;
+    }
+    if (!remove_group_files(gid)) {
+        reply_code(s, 480);
         return;
     }
     for (i = member_count - 1; i >= 0; i--) {
@@ -602,7 +610,9 @@ void cmd_kick(struct session *s, char **arg)
         return;
     }
     m = find_member(gid, arg[1]);
-    if (m == NULL) {
+    if (!account_exists(arg[1])) {
+        reply_code(s, 511);
+    } else if (m == NULL) {
         reply_code(s, 515);
     } else if (strcmp(arg[1], s->user) == 0) {
         reply_code(s, 545);
@@ -620,7 +630,9 @@ void cmd_transferlead(struct session *s, char **arg)
     if (!require_group(s, arg[0], 1, &gid)) {
         return;
     }
-    if (find_member(gid, arg[1]) == NULL) {
+    if (!account_exists(arg[1])) {
+        reply_code(s, 511);
+    } else if (find_member(gid, arg[1]) == NULL) {
         reply_code(s, 515);
     } else if (strcmp(arg[1], s->user) == 0) {
         reply_code(s, 545);

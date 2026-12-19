@@ -1,6 +1,6 @@
-# FSMP/4.1 – Chia sẻ file theo nhóm
+# FSMP/4.2 – Chia sẻ file theo nhóm
 
-Cài đặt đơn giản theo đặc tả FSMP/4.1: đủ 27 lệnh, server một tiến trình dùng `poll()` và socket non-blocking.
+Cài đặt đơn giản theo đặc tả FSMP/4.2: đủ 27 lệnh, server một tiến trình dùng `poll()` và socket non-blocking.
 
 ## Build và chạy (Ubuntu 20.04, GCC)
 
@@ -14,12 +14,12 @@ Server đọc và ghi trong thư mục đang đứng:
 
 | File / thư mục | Nội dung |
 |---|---|
-| `account.txt` | `username password status` (1 = hoạt động, 0 = vô hiệu hóa) |
+| `account.txt` | `username password` |
 | `group.txt` | nhóm, thành viên, yêu cầu và lời mời (tự tạo) |
 | `storage/<gid>/` | file của từng nhóm (tự tạo) |
-| `server.log` | `[dd/mm/yyyy hh:mm:ss]$IP:Port$user$request$reply`, mật khẩu được che |
+| `server.log` | `[dd/mm/yyyy hh:mm:ss]$IP:Port$user$request$code`, mật khẩu được che; sự kiện có tên `EV_...` |
 
-Tài khoản mẫu: `tungbt`, `admin` (mật khẩu `123456`); `ductq` bị vô hiệu hóa.
+Tài khoản mẫu: `tungbt`, `admin`, `ductq` (mật khẩu `123456`).
 
 ## Cấu trúc mã
 
@@ -43,10 +43,9 @@ Tài khoản mẫu: `tungbt`, `admin` (mật khẩu `123456`); `ductq` bị vô 
 
 ## Những chỗ đặc tả không nói rõ và cách đã chọn
 
-- Timeout: idle 300 giây, transfer 60 giây không có dữ liệu. Tối đa 100 kết nối (quá thì 469).
-  Đổi được lúc build: `-DIDLE_TIMEOUT=...`, `-DTRANSFER_TIMEOUT=...`, `-DMAX_CLIENTS=...`.
-- Lần sai mật khẩu thứ 5 vẫn trả 531; từ lần sau trả 431. Bộ đếm khóa nằm trong RAM (restart server thì về 0).
-- Hai client cùng STOR vào một đích: client thứ hai nhận 444.
-- File "đang bận" là file đang STOR/RETR hoặc cây đang được COPY/RMD.
+- Các hằng số ở Mục 0 nằm đầu `TCP_Server/server.h`. Ba hằng số đổi được lúc build để thử:
+  `-DIDLE_TIMEOUT=...`, `-DTRANSFER_TIMEOUT=...`, `-DMAX_CLIENTS=...`.
+- Bộ đếm khóa đăng nhập nằm trong RAM (restart server thì về 0).
+- 150 không ghi log riêng vì mỗi lệnh chỉ có một dòng log, ghi lúc có 226 hoặc 480.
 - File tạm của STOR nằm ở `storage/tmp/` (ngoài thư mục nhóm), commit bằng `link()` nên không ghi đè.
 - Mật khẩu lưu dạng chữ thường trong `account.txt` (đặc tả không yêu cầu băm).

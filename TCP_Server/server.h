@@ -1,5 +1,5 @@
 /*
- * FSMP/4.1 server - shared definitions.
+ * FSMP/4.2 server - shared definitions.
  *
  *   server.c   sockets, poll(), line/raw mode, command dispatch, replies, log
  *   account.c  REG, LOGIN, PASSWD, QUIT
@@ -16,20 +16,24 @@
 #include <sys/types.h>
 #include <time.h>
 
-/* These three can be changed at build time, for example -DIDLE_TIMEOUT=5 (for testing). */
+/* Constants of the protocol (section 0).
+ * The first three can be changed at build time, for example -DIDLE_TIMEOUT=5 (for testing). */
 #ifndef MAX_CLIENTS
 #define MAX_CLIENTS 100          /* More clients get reply 469 */
 #endif
 #ifndef IDLE_TIMEOUT
-#define IDLE_TIMEOUT 300         /* Seconds without a command -> 499 */
+#define IDLE_TIMEOUT 600         /* Seconds without a complete command line -> 499 */
 #endif
 #ifndef TRANSFER_TIMEOUT
-#define TRANSFER_TIMEOUT 60      /* Seconds without file data -> 499 */
+#define TRANSFER_TIMEOUT 60      /* Seconds without file data -> close the connection */
 #endif
 
 #define MAX_LINE 8192            /* One command line, including CRLF */
+#define MAX_MEMBERS 50           /* Members of one group, with the leader */
+#define LOGIN_MAX_FAIL 5         /* Wrong passwords in a row before the account is locked */
+#define LOCK_DURATION 300        /* Seconds an account stays locked */
+
 #define BLOCK_SIZE 65536         /* File data is moved in blocks of this size */
-#define MAX_MEMBERS 50           /* Members of one group */
 #define NAME_SIZE 33             /* Username: 32 bytes + '\0' */
 #define PASSWORD_SIZE 65         /* Password: 64 bytes + '\0' */
 #define GROUP_NAME_SIZE 65       /* Group name: 64 bytes + '\0' */
@@ -61,6 +65,7 @@ struct session {
     size_t out_sent;
     /* File transfer (RAW_RECV / RAW_SEND) */
     int file_fd;
+    unsigned long long size;      /* Size of the whole file */
     unsigned long long remaining; /* Raw bytes still to receive or send */
     char temp_path[64];           /* Temporary file of an upload */
     /* Paths in use by a transfer (path) or by a COPY/RMD job (path and path2) */
@@ -78,7 +83,8 @@ void reply_code(struct session *s, int code);
 void reply_list(struct session *s, int count, const struct text *records);
 int text_add(struct text *text, const char *data, size_t length);
 int text_printf(struct text *text, const char *format, ...);
-void drop_session(struct session *s, const char *reason);
+void write_log(const char *address, const char *user, const char *request, const char *result);
+void drop_session(struct session *s, int timeout);
 void serve(struct session *s);
 
 /* account.c */

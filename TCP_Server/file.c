@@ -76,12 +76,14 @@ static void real_path(long long gid, const char *path, char *result)
 }
 
 /**
- * @function check_parents: Every directory above the target must exist,
- *                          and no part of the path may be a symbolic link.
+ * @function check_path: Every directory above the target must exist,
+ *                       and no part of the path may be a symbolic link.
  *
- * @return: 0 if fine, otherwise the reply code 514, 573 or 553.
+ * @param need_dir: 1 if the target itself must also be an existing directory.
+ *
+ * @return: 0 if fine, otherwise the reply code 513, 573 or 553.
  */
-static int check_parents(long long gid, const char *path)
+static int check_path(long long gid, const char *path, int need_dir)
 {
     char full[PATH_MAX];
     struct stat info;
@@ -100,11 +102,11 @@ static int check_parents(long long gid, const char *path)
             if (S_ISLNK(info.st_mode)) {
                 return 553;
             }
-            if (next != NULL && !S_ISDIR(info.st_mode)) {
+            if ((next != NULL || need_dir) && !S_ISDIR(info.st_mode)) {
                 return 573;
             }
-        } else if (next != NULL) {
-            return 514;
+        } else if (next != NULL || need_dir) {
+            return 513;
         }
         if (next != NULL) {
             *next = '/';
@@ -115,13 +117,15 @@ static int check_parents(long long gid, const char *path)
 }
 
 /**
- * @function open_path: The checks shared by the file commands, in protocol order:
- *                      path syntax, group and role, then the parent directories.
+ * @function open_path: The checks shared by the commands with one path, in protocol order:
+ *                      path syntax, group and role, then the directories on the path.
+ *
+ * @param need_dir: 1 if the path must be an existing directory.
  *
  * @return: 1 if the caller may continue, 0 if a reply was sent.
  */
 static int open_path(struct session *s, const char *gid_text, const char *raw, int need_leader,
-                     long long *gid, char *path, char *full)
+                     int need_dir, long long *gid, char *path, char *full)
 {
     int code;
 
@@ -132,7 +136,7 @@ static int open_path(struct session *s, const char *gid_text, const char *raw, i
     if (!require_group(s, gid_text, need_leader, gid)) {
         return 0;
     }
-    code = check_parents(*gid, path);
+    code = check_path(*gid, path, need_dir);
     if (code != 0) {
         reply_code(s, code);
         return 0;
@@ -154,7 +158,7 @@ static int is_inside(const char *path, const char *dir)
     return strncmp(path, dir, length) == 0 && (path[length] == '\0' || path[length] == '/');
 }
 
-/* 1 if an upload or download is using "path" or something inside it. */
+/* 1 if an upload or download is using "path" or something inside it (443 or 444). */
 static int transfer_busy(long long gid, const char *path)
 {
     int i;
@@ -170,28 +174,47 @@ static int transfer_busy(long long gid, const char *path)
     return 0;
 }
 
-/* 1 if a running COPY/RMD job works on a tree that overlaps "path". */
-static int job_busy(long long gid, const char *path)
+/* 1 if "path" is inside a tree locked by a running COPY/RMD job (443). */
+static int is_locked(long long gid, const char *path)
 {
     int i;
 
     for (i = 0; i < MAX_CLIENTS; i++) {
         const struct session *s = &sessions[i];
 
-        if (s->state == CLOSED || s->job == 0 || s->gid != gid) {
-            continue;
-        }
-        if (is_inside(path, s->path) || is_inside(s->path, path) ||
-            (s->path2[0] != '\0' && (is_inside(path, s->path2) || is_inside(s->path2, path)))) {
+        if (s->state != CLOSED && s->job != 0 && s->gid == gid &&
+            (is_inside(path, s->path) || (s->path2[0] != '\0' && is_inside(path, s->path2)))) {
             return 1;
         }
     }
     return 0;
 }
 
+/* 1 if "path" already exists, or an unfinished upload has reserved this name (523). */
+static int is_taken(long long gid, const char *path)
+{
+    char full[PATH_MAX];
+    struct stat info;
+    int i;
+
+    real_path(gid, path, full);
+    if (lstat(full, &info) == 0) {
+        return 1;
+    }
+    for (i = 0; i < MAX_CLIENTS; i++) {
+        if (sessions[i].state == RAW_RECV && sessions[i].gid == gid &&
+            strcmp(sessions[i].path, path) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Used before a group is deleted. Only the leader can start a COPY/RMD job, and a leader
+ * has one session with one command at a time, so no job can be running now. */
 int group_busy(long long gid)
 {
-    return transfer_busy(gid, "/") || job_busy(gid, "/");
+    return transfer_busy(gid, "/");
 }
 
 /* ---------------------------------------------------------------- whole directory trees */
@@ -375,15 +398,11 @@ void cmd_list(struct session *s, char **arg)
     int ok = 1;
     DIR *dir;
 
-    if (!open_path(s, arg[0], arg[1], 0, &gid, path, full)) {
+    if (!open_path(s, arg[0], arg[1], 0, 1, &gid, path, full)) {
         return;
     }
-    if (lstat(full, &info) != 0) {
-        reply_code(s, 514);
-        return;
-    }
-    if (!S_ISDIR(info.st_mode)) {
-        reply_code(s, 573);
+    if (is_locked(gid, path)) {
+        reply_code(s, 443);
         return;
     }
     dir = opendir(full);
@@ -419,15 +438,14 @@ void cmd_mkd(struct session *s, char **arg)
 {
     char path[PATH_MAX];
     char full[PATH_MAX];
-    struct stat info;
     long long gid;
 
-    if (!open_path(s, arg[0], arg[1], 0, &gid, path, full)) {
+    if (!open_path(s, arg[0], arg[1], 0, 0, &gid, path, full)) {
         return;
     }
-    if (lstat(full, &info) == 0) {
+    if (is_taken(gid, path)) {
         reply_code(s, 523);
-    } else if (job_busy(gid, path)) {
+    } else if (is_locked(gid, path)) {
         reply_code(s, 443);
     } else if (mkdir(full, 0755) != 0) {
         reply_code(s, errno == ENAMETOOLONG ? 553 : 480);
@@ -441,19 +459,14 @@ void cmd_rmd(struct session *s, char **arg)
 {
     char path[PATH_MAX];
     char full[PATH_MAX];
-    struct stat info;
     long long gid;
 
-    if (!open_path(s, arg[0], arg[1], 1, &gid, path, full)) {
+    if (!open_path(s, arg[0], arg[1], 1, 1, &gid, path, full)) {
         return;
     }
     if (strcmp(path, "/") == 0) {
         reply_code(s, 543);
-    } else if (lstat(full, &info) != 0) {
-        reply_code(s, 514);
-    } else if (!S_ISDIR(info.st_mode)) {
-        reply_code(s, 573);
-    } else if (job_busy(gid, path) || transfer_busy(gid, path)) {
+    } else if (is_locked(gid, path) || transfer_busy(gid, path)) {
         reply_code(s, 443);
     } else {
         start_job(s, gid, path, "", full, NULL);
@@ -468,14 +481,16 @@ void cmd_dele(struct session *s, char **arg)
     struct stat info;
     long long gid;
 
-    if (!open_path(s, arg[0], arg[1], 1, &gid, path, full)) {
+    if (!open_path(s, arg[0], arg[1], 1, 0, &gid, path, full)) {
         return;
     }
     if (lstat(full, &info) != 0) {
         reply_code(s, 514);
     } else if (!S_ISREG(info.st_mode)) {
         reply_code(s, 574);
-    } else if (job_busy(gid, path) || transfer_busy(gid, path)) {
+    } else if (is_locked(gid, path)) {
+        reply_code(s, 443);
+    } else if (transfer_busy(gid, path)) {
         reply_code(s, 444);
     } else {
         reply_code(s, unlink(full) == 0 ? 250 : 480);
@@ -487,12 +502,13 @@ static void move_entry(struct session *s, long long gid, const char *path, const
                        const char *full, int is_directory)
 {
     char new_full[PATH_MAX];
-    struct stat info;
 
     real_path(gid, target, new_full);
-    if (lstat(new_full, &info) == 0) {
+    if (is_taken(gid, target)) {
         reply_code(s, 523);
-    } else if (job_busy(gid, path) || transfer_busy(gid, path) || job_busy(gid, target)) {
+    } else if (is_locked(gid, path) || is_locked(gid, target)) {
+        reply_code(s, 443);
+    } else if (transfer_busy(gid, path)) {
         reply_code(s, is_directory ? 443 : 444);
     } else if (rename(full, new_full) != 0) {
         reply_code(s, errno == ENAMETOOLONG ? 553 : 480);
@@ -515,7 +531,7 @@ void cmd_rename(struct session *s, char **arg)
         reply_code(s, 553);
         return;
     }
-    if (!open_path(s, arg[0], arg[1], 1, &gid, path, full)) {
+    if (!open_path(s, arg[0], arg[1], 1, 0, &gid, path, full)) {
         return;
     }
     if (strcmp(path, "/") == 0) {
@@ -523,7 +539,7 @@ void cmd_rename(struct session *s, char **arg)
         return;
     }
     if (lstat(full, &info) != 0) {
-        reply_code(s, 514);
+        reply_code(s, 513);
         return;
     }
     parent_length = (int)(strrchr(path, '/') - path);
@@ -536,54 +552,70 @@ void cmd_rename(struct session *s, char **arg)
     move_entry(s, gid, path, target, full, S_ISDIR(info.st_mode));
 }
 
+/**
+ * @function open_two_paths: The checks shared by MOVE and COPY, in protocol order.
+ *
+ * @param arg: <gid> "<source>" "<destination>"
+ * @param need_dir: 1 if the destination must be an existing directory (MOVE).
+ * @param is_directory: Filled with 1 if the source is a directory, 0 if it is a file.
+ *
+ * @return: 1 if the caller may continue, 0 if a reply was sent.
+ */
+static int open_two_paths(struct session *s, char **arg, int need_dir, long long *gid,
+                          char *source, char *destination, char *full, int *is_directory)
+{
+    struct stat info;
+    int code;
+    int code2;
+
+    if (!normalize(arg[1], source) || !normalize(arg[2], destination)) {
+        reply_code(s, 553);
+        return 0;
+    }
+    if (!require_group(s, arg[0], 1, gid)) {
+        return 0;
+    }
+    /* The source is "/", or the destination is the source itself or inside it. */
+    if (is_inside(destination, source)) {
+        reply_code(s, 543);
+        return 0;
+    }
+    real_path(*gid, source, full);
+    code = check_path(*gid, source, 0);
+    if (code == 0 && lstat(full, &info) != 0) {
+        code = 513;
+    }
+    code2 = check_path(*gid, destination, need_dir);
+    if (code == 0 || (code == 573 && code2 == 513)) {
+        code = code2;                            /* 513 comes before 573 in the protocol */
+    }
+    if (code != 0) {
+        reply_code(s, code);
+        return 0;
+    }
+    *is_directory = S_ISDIR(info.st_mode);
+    return 1;
+}
+
 /* MOVE <gid> "<source>" "<destination_dir>": the name stays the same. */
 void cmd_move(struct session *s, char **arg)
 {
     char path[PATH_MAX];
     char full[PATH_MAX];
     char folder[PATH_MAX];
-    char folder_full[PATH_MAX];
     char target[PATH_MAX];
-    struct stat info;
-    struct stat folder_info;
     long long gid;
-    int code;
+    int is_directory;
 
-    if (!normalize(arg[2], folder)) {
+    if (!open_two_paths(s, arg, 1, &gid, path, folder, full, &is_directory)) {
+        return;
+    }
+    strcpy(target, strcmp(folder, "/") == 0 ? "" : folder);
+    if (!append_name(target, strrchr(path, '/') + 1) || strlen(target) > PATH_MAX - 64) {
         reply_code(s, 553);
         return;
     }
-    if (!open_path(s, arg[0], arg[1], 1, &gid, path, full)) {
-        return;
-    }
-    if (strcmp(path, "/") == 0) {
-        reply_code(s, 543);
-        return;
-    }
-    if (lstat(full, &info) != 0) {
-        reply_code(s, 514);
-        return;
-    }
-    code = check_parents(gid, folder);
-    real_path(gid, folder, folder_full);
-    if (code != 0) {
-        reply_code(s, code);
-    } else if (lstat(folder_full, &folder_info) != 0) {
-        reply_code(s, 514);
-    } else if (!S_ISDIR(folder_info.st_mode)) {
-        reply_code(s, 573);
-    } else if (is_inside(folder, path)) {
-        reply_code(s, 543);                      /* Into itself or its own subtree */
-    } else {
-        const char *name = strrchr(path, '/') + 1;
-
-        strcpy(target, strcmp(folder, "/") == 0 ? "" : folder);
-        if (!append_name(target, name) || strlen(target) > PATH_MAX - 64) {
-            reply_code(s, 553);
-            return;
-        }
-        move_entry(s, gid, path, target, full, S_ISDIR(info.st_mode));
-    }
+    move_entry(s, gid, path, target, full, is_directory);
 }
 
 /* COPY <gid> "<source>" "<destination_path>" */
@@ -593,36 +625,17 @@ void cmd_copy(struct session *s, char **arg)
     char full[PATH_MAX];
     char target[PATH_MAX];
     char target_full[PATH_MAX];
-    struct stat info;
-    struct stat target_info;
     long long gid;
-    int code;
+    int is_directory;
 
-    if (!normalize(arg[2], target)) {
-        reply_code(s, 553);
+    if (!open_two_paths(s, arg, 0, &gid, path, target, full, &is_directory)) {
         return;
     }
-    if (!open_path(s, arg[0], arg[1], 1, &gid, path, full)) {
-        return;
-    }
-    if (strcmp(path, "/") == 0) {
-        reply_code(s, 543);
-        return;
-    }
-    if (lstat(full, &info) != 0) {
-        reply_code(s, 514);
-        return;
-    }
-    code = check_parents(gid, target);
     real_path(gid, target, target_full);
-    if (code != 0) {
-        reply_code(s, code);
-    } else if (is_inside(target, path)) {
-        reply_code(s, 543);
-    } else if (lstat(target_full, &target_info) == 0) {
+    if (is_taken(gid, target)) {
         reply_code(s, 523);
-    } else if (job_busy(gid, path) || job_busy(gid, target) || transfer_busy(gid, target)) {
-        reply_code(s, S_ISDIR(info.st_mode) ? 443 : 444);
+    } else if (is_locked(gid, path) || is_locked(gid, target)) {
+        reply_code(s, 443);
     } else {
         start_job(s, gid, path, target, full, target_full);
     }
@@ -630,29 +643,25 @@ void cmd_copy(struct session *s, char **arg)
 
 /* ---------------------------------------------------------------- upload and download */
 
-/* STOR <gid> <size> "<path>": reply 150, then receive exactly <size> raw bytes. */
+/* STOR <gid> <size> "<path>": reply 150, then receive exactly <size> raw bytes.
+ * From 150 on, is_taken() sees this session, so the path is reserved for this upload. */
 void cmd_stor(struct session *s, char **arg)
 {
     char path[PATH_MAX];
     char full[PATH_MAX];
-    struct stat info;
     struct statvfs disk;
     unsigned long long size = strtoull(arg[1], NULL, 10);
     long long gid;
 
-    if (!open_path(s, arg[0], arg[2], 0, &gid, path, full)) {
+    if (!open_path(s, arg[0], arg[2], 0, 0, &gid, path, full)) {
         return;
     }
-    if (lstat(full, &info) == 0) {
+    if (is_taken(gid, path)) {
         reply_code(s, 523);
         return;
     }
-    if (job_busy(gid, path)) {
+    if (is_locked(gid, path)) {
         reply_code(s, 443);
-        return;
-    }
-    if (transfer_busy(gid, path)) {              /* Someone is uploading the same file */
-        reply_code(s, 444);
         return;
     }
     /* Is there enough disk space? */
@@ -669,6 +678,7 @@ void cmd_stor(struct session *s, char **arg)
     }
     s->gid = gid;
     snprintf(s->path, sizeof(s->path), "%s", path);
+    s->size = size;
     s->remaining = size;
     s->state = RAW_RECV;
     reply(s, "150 Ready to receive %llu bytes", size);
@@ -682,10 +692,9 @@ static void finish_upload(struct session *s)
 
     s->state = AUTHED;
     real_path(s->gid, s->path, full);
-    if (close(s->file_fd) != 0) {
+    /* link() fails if the target exists, so a file is never overwritten. */
+    if (close(s->file_fd) != 0 || link(s->temp_path, full) != 0) {
         code = 480;
-    } else if (link(s->temp_path, full) != 0) {  /* link() fails if the target exists */
-        code = errno == EEXIST ? 523 : errno == ENOENT ? 514 : errno == ENOTDIR ? 573 : 480;
     }
     unlink(s->temp_path);
     reply_code(s, code);
@@ -706,7 +715,7 @@ int receive_step(struct session *s)
 
         if (result <= 0) {
             /* The rest of the file is still coming, so the connection must be closed. */
-            drop_session(s, "480 Could not write the file");
+            drop_session(s, 0);
             return 0;
         }
         written += (size_t)result;
@@ -729,7 +738,7 @@ void cmd_retr(struct session *s, char **arg)
     struct stat info;
     long long gid;
 
-    if (!open_path(s, arg[0], arg[1], 0, &gid, path, full)) {
+    if (!open_path(s, arg[0], arg[1], 0, 0, &gid, path, full)) {
         return;
     }
     if (lstat(full, &info) != 0) {
@@ -740,8 +749,8 @@ void cmd_retr(struct session *s, char **arg)
         reply_code(s, 574);
         return;
     }
-    if (job_busy(gid, path)) {
-        reply_code(s, 444);
+    if (is_locked(gid, path)) {
+        reply_code(s, 443);
         return;
     }
     s->file_fd = open(full, O_RDONLY);
@@ -756,7 +765,8 @@ void cmd_retr(struct session *s, char **arg)
     }
     s->gid = gid;
     snprintf(s->path, sizeof(s->path), "%s", path);
-    s->remaining = (unsigned long long)info.st_size;
+    s->size = (unsigned long long)info.st_size;
+    s->remaining = s->size;
     s->state = RAW_SEND;
     reply(s, "150 Opening data stream for %llu bytes", s->remaining);
 }
@@ -776,7 +786,7 @@ void send_step(struct session *s)
     count = read(s->file_fd, block,
                  s->remaining < BLOCK_SIZE ? (size_t)s->remaining : BLOCK_SIZE);
     if (count <= 0 || !text_add(&s->out, block, (size_t)count)) {
-        drop_session(s, "480 Could not read the file");   /* No reply inside file bytes */
+        drop_session(s, 0);                      /* No reply inside file bytes */
         return;
     }
     s->remaining -= (unsigned long long)count;

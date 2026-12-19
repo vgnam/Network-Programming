@@ -1,8 +1,8 @@
 /*
  * Accounts and sessions: REG, LOGIN, PASSWD, QUIT.
  *
- * account.txt holds one account per line: "username password status"
- * (status 1 = active, 0 = disabled), like the homework account file.
+ * account.txt holds one account per line: "username password",
+ * like the homework account file.
  */
 #include "server.h"
 
@@ -11,13 +11,10 @@
 #include <string.h>
 
 #define ACCOUNT_FILE "account.txt"
-#define MAX_FAILURES 5        /* Wrong passwords in a row before the account is locked */
-#define LOCK_SECONDS 300
 
 struct account {
     char name[NAME_SIZE];
     char password[PASSWORD_SIZE];
-    int status;
     int failures;             /* Wrong logins in a row */
     time_t locked_until;
 };
@@ -66,7 +63,7 @@ int account_exists(const char *name)
 }
 
 /* Add an account to the list in memory. Returns NULL if there is no memory. */
-static struct account *add_account(const char *name, const char *password, int status)
+static struct account *add_account(const char *name, const char *password)
 {
     struct account *bigger = realloc(accounts, sizeof(*accounts) * (size_t)(account_count + 1));
     struct account *a;
@@ -79,7 +76,6 @@ static struct account *add_account(const char *name, const char *password, int s
     memset(a, 0, sizeof(*a));
     snprintf(a->name, sizeof(a->name), "%s", name);
     snprintf(a->password, sizeof(a->password), "%s", password);
-    a->status = status;
     return a;
 }
 
@@ -87,14 +83,16 @@ void load_accounts(void)
 {
     char name[NAME_SIZE];
     char password[PASSWORD_SIZE];
-    int status;
+    char line[256];
     FILE *file = fopen(ACCOUNT_FILE, "r");
 
     if (file == NULL) {
         return;   /* No accounts yet */
     }
-    while (fscanf(file, "%32s %64s %d", name, password, &status) == 3) {
-        add_account(name, password, status);
+    while (fgets(line, sizeof(line), file) != NULL) {
+        if (sscanf(line, "%32s %64s", name, password) == 2) {
+            add_account(name, password);
+        }
     }
     fclose(file);
 }
@@ -110,8 +108,7 @@ static int save_accounts(void)
         return 0;
     }
     for (i = 0; i < account_count; i++) {
-        if (fprintf(file, "%s %s %d\n", accounts[i].name, accounts[i].password,
-                    accounts[i].status) < 0) {
+        if (fprintf(file, "%s %s\n", accounts[i].name, accounts[i].password) < 0) {
             ok = 0;
         }
     }
@@ -128,7 +125,7 @@ void cmd_reg(struct session *s, char **arg)
         reply_code(s, 549);
     } else if (account_exists(arg[0])) {
         reply_code(s, 521);
-    } else if (add_account(arg[0], arg[1], 1) == NULL) {
+    } else if (add_account(arg[0], arg[1]) == NULL) {
         reply_code(s, 480);
     } else if (!save_accounts()) {
         account_count--;
@@ -142,6 +139,7 @@ void cmd_reg(struct session *s, char **arg)
 void cmd_login(struct session *s, char **arg)
 {
     struct account *a;
+    char event[64];
     int i;
 
     if (s->state != NOT_AUTH) {
@@ -163,15 +161,13 @@ void cmd_login(struct session *s, char **arg)
     }
     if (strcmp(a->password, arg[1]) != 0) {
         /* The counter belongs to the account, so reconnecting does not reset it. */
-        if (++a->failures >= MAX_FAILURES) {
-            a->locked_until = time(NULL) + LOCK_SECONDS;
-        }
+        a->failures++;
         reply_code(s, 531);
-        return;
-    }
-    a->failures = 0;
-    if (a->status != 1) {
-        reply_code(s, 541);
+        if (a->failures >= LOGIN_MAX_FAIL) {
+            a->locked_until = time(NULL) + LOCK_DURATION;
+            snprintf(event, sizeof(event), "EV_ACCOUNT_LOCKED %s", a->name);
+            write_log(s->address, s->user, event, "-");
+        }
         return;
     }
     for (i = 0; i < MAX_CLIENTS; i++) {
@@ -182,6 +178,7 @@ void cmd_login(struct session *s, char **arg)
     }
     snprintf(s->user, sizeof(s->user), "%s", a->name);
     s->state = AUTHED;
+    a->failures = 0;
     reply_code(s, 230);
 }
 
